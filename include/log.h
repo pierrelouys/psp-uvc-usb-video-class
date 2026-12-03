@@ -2,6 +2,17 @@
 #define UVC_LOG_H
 
 /*
+ * Diagnostics are a build option. UVC_DEBUG=1 (uvc_debug.prx) enables the file
+ * logger and every counter, timer and trace that feeds it; UVC_DEBUG=0 (uvc.prx)
+ * compiles all of that out, so the plugin does no diagnostic work at all.
+ */
+#ifndef UVC_DEBUG
+#define UVC_DEBUG 0
+#endif
+
+#if UVC_DEBUG
+
+/*
  * File logger. Messages are queued in a ring buffer and written to
  * "<plugin path without extension>.log" by a low-priority writer thread, so
  * logging never blocks the USB control path or the video loop on Memory Stick
@@ -19,5 +30,15 @@ void log_flush(void);
 void log_shutdown(void);
 
 #define LOG(...) log_printf(__VA_ARGS__)
+
+#else /* !UVC_DEBUG */
+
+static inline int log_init(const char *module_path) { (void)module_path; return 0; }
+static inline void log_flush(void) { }
+static inline void log_shutdown(void) { }
+
+#define LOG(...) ((void)0)
+
+#endif /* UVC_DEBUG */
 
 #endif

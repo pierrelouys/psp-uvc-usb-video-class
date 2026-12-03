@@ -1,3 +1,5 @@
+#include <stddef.h>
+#include <stdint.h>
 #include "format_conversion.h"
 
 #define CLIP(x) ((x) > 255 ? 255 : ((x) < 0 ? 0 : x))
@@ -7,7 +9,7 @@
 #define RGB2U(R, G, B) CLIP(( ( -38 * (R) -  74 * (G) + 112 * (B) + 128) >> 8) + 128)
 #define RGB2V(R, G, B) CLIP(( ( 112 * (R) -  94 * (G) -  18 * (B) + 128) >> 8) + 128)
 
-void r8g8b8a8_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
+static void r8g8b8a8_to_yuy2_ref(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
 {
 	int i, j;
 
@@ -40,7 +42,7 @@ void r8g8b8a8_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_str
 	}
 }
 
-void r5g6b5_to_yuy2(const unsigned char *rgb, unsigned char *yuy2, int in_stride, int width, int height)
+static void r5g6b5_to_yuy2_ref(const unsigned char *rgb, unsigned char *yuy2, int in_stride, int width, int height)
 {
 	int i, j;
 
@@ -84,7 +86,7 @@ void r5g6b5_to_yuy2(const unsigned char *rgb, unsigned char *yuy2, int in_stride
 	}
 }
 
-void r5g5b5a1_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
+static void r5g5b5a1_to_yuy2_ref(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
 {
 	int i, j;
 
@@ -128,7 +130,7 @@ void r5g5b5a1_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_str
 	}
 }
 
-void r4g4b4a4_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
+static void r4g4b4a4_to_yuy2_ref(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
 {
 	int i, j;
 
@@ -160,6 +162,145 @@ void r4g4b4a4_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_str
 			yuy2p[1] = u;
 			yuy2p[2] = y1;
 			yuy2p[3] = v;
+		}
+	}
+}
+
+/*
+ * Fast converters. These do the same BT.601 conversion as the reference code
+ * above, with 32-bit loads (two pixels per load), no clipping (the results are
+ * provably inside 16..235 / 16..240) and, for the 16-bit formats, small lookup
+ * tables that already include the expansion of each component to 8 bits. The
+ * chroma of a pixel pair is computed from the sum of the two pixels instead of
+ * from their rounded average; the difference is at most one level.
+ *
+ * Alignment is checked first; anything unusual takes the reference path.
+ */
+
+struct csc_tab {
+	int y_r[32], u_r[32], v_r[32];
+	int y_g[64], u_g[64], v_g[64];
+	int y_b[32], u_b[32], v_b[32];
+};
+
+static struct csc_tab tab565, tab5551, tab4444;
+static int tabs_ready;
+
+static void tab_set_r(struct csc_tab *t, int i, int v)
+{
+	t->y_r[i] = 66 * v;
+	t->u_r[i] = -38 * v;
+	t->v_r[i] = 112 * v;
+}
+
+static void tab_set_g(struct csc_tab *t, int i, int v)
+{
+	t->y_g[i] = 129 * v;
+	t->u_g[i] = -74 * v;
+	t->v_g[i] = -94 * v;
+}
+
+static void tab_set_b(struct csc_tab *t, int i, int v)
+{
+	t->y_b[i] = 25 * v;
+	t->u_b[i] = 112 * v;
+	t->v_b[i] = -18 * v;
+}
+
+static void tabs_init(void)
+{
+	int i;
+
+	for (i = 0; i < 32; i++) {
+		int v = (i * 527 + 23) >> 6;
+
+		tab_set_r(&tab565, i, v);
+		tab_set_b(&tab565, i, v);
+		tab_set_r(&tab5551, i, v);
+		tab_set_g(&tab5551, i, v);
+		tab_set_b(&tab5551, i, v);
+	}
+	for (i = 0; i < 64; i++)
+		tab_set_g(&tab565, i, (i * 259 + 33) >> 6);
+	for (i = 0; i < 16; i++) {
+		int v = i << 4;
+
+		tab_set_r(&tab4444, i, v);
+		tab_set_g(&tab4444, i, v);
+		tab_set_b(&tab4444, i, v);
+	}
+	tabs_ready = 1;
+}
+
+#define DEFINE_CSC16(NAME, REF, TAB, RS, RM, GS, GM, BS, BM)					\
+void NAME(const unsigned char *rgb, unsigned char *yuy2, int in_stride, int width, int height)	\
+{												\
+	const struct csc_tab *t = &(TAB);							\
+	int i, j;										\
+												\
+	if ((((uintptr_t)rgb | (unsigned int)(in_stride * 2)) & 3) || ((uintptr_t)yuy2 & 1) ||	\
+	    (width & 1)) {									\
+		REF(rgb, yuy2, in_stride, width, height);					\
+		return;										\
+	}											\
+	if (!tabs_ready)									\
+		tabs_init();									\
+	for (i = 0; i < height; i++) {								\
+		const uint32_t *s = (const uint32_t *)(rgb + 2 * (size_t)i * (size_t)in_stride);	\
+		uint16_t *d = (uint16_t *)(yuy2 + 2 * (size_t)i * (size_t)width);		\
+												\
+		for (j = 0; j < width; j += 2) {						\
+			uint32_t w = *s++;							\
+			uint32_t p0 = w & 0xFFFF, p1 = w >> 16;					\
+			unsigned int r0 = (p0 >> (RS)) & (RM), g0 = (p0 >> (GS)) & (GM),	\
+				     b0 = (p0 >> (BS)) & (BM);					\
+			unsigned int r1 = (p1 >> (RS)) & (RM), g1 = (p1 >> (GS)) & (GM),	\
+				     b1 = (p1 >> (BS)) & (BM);					\
+			int y0 = ((t->y_r[r0] + t->y_g[g0] + t->y_b[b0] + 128) >> 8) + 16;	\
+			int y1 = ((t->y_r[r1] + t->y_g[g1] + t->y_b[b1] + 128) >> 8) + 16;	\
+			int u = ((t->u_r[r0] + t->u_r[r1] + t->u_g[g0] + t->u_g[g1] +		\
+				  t->u_b[b0] + t->u_b[b1] + 256) >> 9) + 128;			\
+			int v = ((t->v_r[r0] + t->v_r[r1] + t->v_g[g0] + t->v_g[g1] +		\
+				  t->v_b[b0] + t->v_b[b1] + 256) >> 9) + 128;			\
+												\
+			d[0] = (uint16_t)(y0 | (u << 8));					\
+			d[1] = (uint16_t)(y1 | (v << 8));					\
+			d += 2;									\
+		}										\
+	}											\
+}
+
+/* PSP 16-bit formats keep red in the low bits. */
+DEFINE_CSC16(r5g6b5_to_yuy2, r5g6b5_to_yuy2_ref, tab565, 0, 0x1F, 5, 0x3F, 11, 0x1F)
+DEFINE_CSC16(r5g5b5a1_to_yuy2, r5g5b5a1_to_yuy2_ref, tab5551, 0, 0x1F, 5, 0x1F, 10, 0x1F)
+DEFINE_CSC16(r4g4b4a4_to_yuy2, r4g4b4a4_to_yuy2_ref, tab4444, 0, 0xF, 4, 0xF, 8, 0xF)
+
+void r8g8b8a8_to_yuy2(const unsigned char *rgba, unsigned char *yuy2, int in_stride, int width, int height)
+{
+	int i, j;
+
+	if (((uintptr_t)rgba & 3) || ((uintptr_t)yuy2 & 1) || (width & 1)) {
+		r8g8b8a8_to_yuy2_ref(rgba, yuy2, in_stride, width, height);
+		return;
+	}
+	for (i = 0; i < height; i++) {
+		const uint32_t *s = (const uint32_t *)(rgba + 4 * (size_t)i * (size_t)in_stride);
+		uint16_t *d = (uint16_t *)(yuy2 + 2 * (size_t)i * (size_t)width);
+
+		for (j = 0; j < width; j += 2) {
+			uint32_t w0 = s[0], w1 = s[1];
+			int r0 = (int)(w0 & 0xFF), g0 = (int)((w0 >> 8) & 0xFF), b0 = (int)((w0 >> 16) & 0xFF);
+			int r1 = (int)(w1 & 0xFF), g1 = (int)((w1 >> 8) & 0xFF), b1 = (int)((w1 >> 16) & 0xFF);
+			int y0 = ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16;
+			int y1 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
+			int rs = r0 + r1, gs = g0 + g1, bs = b0 + b1;
+			int u = ((-38 * rs - 74 * gs + 112 * bs + 256) >> 9) + 128;
+			int v = ((112 * rs - 94 * gs - 18 * bs + 256) >> 9) + 128;
+
+			s += 2;
+			d[0] = (uint16_t)(y0 | (u << 8));
+			d[1] = (uint16_t)(y1 | (v << 8));
+			d += 2;
 		}
 	}
 }

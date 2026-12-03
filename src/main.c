@@ -377,11 +377,15 @@ static void uvc_handle_video_streaming_req(const struct DeviceRequest *req)
 #define AUDIO_PKT_BUF		(AUDIO_PKT_MAX_FRAMES * AUDIO_FRAME_BYTES)
 #define AUDIO_EV_WAKE		(1u << AUDIO_PKT_SLOTS)
 #define AUDIO_EV_ALL		((1u << (AUDIO_PKT_SLOTS + 1)) - 1)
+#define AUDIO_EV_STUCK		(1u << (AUDIO_PKT_SLOTS + 2))	/* a request never completed: cancel and restart */
 #define AUDIO_WAIT_US		250000
 #define AUDIO_CANCEL_WAIT_US	300000
 #define AUDIO_STOP_TIMEOUT_US	500000
 #define AUDIO_RETRY_US		100000
-#define AUDIO_THREAD_PRIORITY	0x1C
+#ifndef UVC_AUDIO_PRIORITY
+#define UVC_AUDIO_PRIORITY	0x1C
+#endif
+#define AUDIO_THREAD_PRIORITY	UVC_AUDIO_PRIORITY
 #define AUDIO_THREAD_STACK	(4 * 1024)
 
 _Static_assert(AUDIO_PKT_MAX_FRAMES * AUDIO_FRAME_BYTES <= AUDIO_EP_MAXPACKET,
@@ -399,14 +403,38 @@ struct audio_req_slot {
 } __attribute__((aligned(64)));
 static struct audio_req_slot audio_req[AUDIO_PKT_SLOTS];
 static volatile int audio_req_rc[AUDIO_PKT_SLOTS];
+/*
+ * UVC_AUDIO_CB=1 (default): the isochronous request is re-queued from its own
+ * completion callback, alternating between two request slots. No thread wakes
+ * per microframe, so the packet is armed with almost no jitter and the game
+ * keeps the processor. The audio thread only starts and stops the chain and
+ * watches it. UVC_AUDIO_CB=0 keeps the older thread-driven loop.
+ */
+#ifndef UVC_AUDIO_CB
+#define UVC_AUDIO_CB		1
+#endif
+#if !UVC_AUDIO_CB
 static unsigned int audio_pending;	/* slots with a request queued; audio thread only */
+#endif
+#if UVC_AUDIO_CB
+#define AUDIO_CB_SLOTS		2
+static volatile int audio_cb_run;		/* the callback may queue the next request */
+static volatile int audio_cb_inflight;		/* a request is queued with the bus driver */
+static volatile unsigned int audio_cb_count;	/* completions seen */
+#endif
+static int audio_submit(int i);
 
+#if UVC_DEBUG
 static struct {
 	unsigned int packets;
 	unsigned int errors;
 	unsigned int submit_errors;
 	unsigned int stalls;
 } audio_usb_stats;
+#define AUSTAT(f)	(audio_usb_stats.f++)
+#else
+#define AUSTAT(f)	((void)0)
+#endif
 
 static void audio_set_alt(int alt)
 {
@@ -456,9 +484,14 @@ static const struct audio_strategy audio_strategies[] = {
 
 static unsigned char audio_big[AUDIO_BIG_SLOTS][AUDIO_BIG_PKTS * AUDIO_PKT_BUF] __attribute__((aligned(64)));
 static int audio_strategy_idx = UVC_AUDIO_STRATEGY;
+#if UVC_DEBUG
 static int audio_ev_printed;
+#endif
+#if !UVC_AUDIO_CB
 static unsigned int audio_strategy_ok;	/* completions with rc == 0 under the current strategy */
+#endif
 
+#if UVC_DEBUG
 /* The first completions, recorded in the callback and printed from the main loop. */
 #define AUDIO_TRACE_MAX		12
 struct audio_trace {
@@ -468,16 +501,143 @@ struct audio_trace {
 static struct audio_trace audio_trace[AUDIO_TRACE_MAX];
 static volatile int audio_trace_count;
 static int audio_trace_printed;
-
-static unsigned int audio_last_done_us;
 static unsigned int audio_dt_min = 0xFFFFFFFFu, audio_dt_max, audio_dt_sum, audio_dt_n;
+#endif
 
+/*
+ * UVC_AUDIO_LOCK=1 (default): the bus driver is patched so a packet is aimed at
+ * the exact microframe in which the host polls (see usbbus_phase_lock in
+ * audio.c), and that microframe is measured from the controller at the start of
+ * every stream. One request per millisecond then reaches the host, each carrying
+ * its own millisecond of audio. If the measurement gives no clear answer the old
+ * scheme (a request per microframe, same audio repeated) is used instead.
+ * UVC_AUDIO_PHI >= 0 skips the measurement and uses that microframe.
+ * UVC_AUDIO_PHASESWEEP=1 steps the microframe through 0..7, 100 ms each, and
+ * tags each test packet (left = microframe + 1, right = 0x4000 | sequence), so a
+ * capture shows which one the host polls in.
+ */
+#ifndef UVC_AUDIO_LOCK
+#define UVC_AUDIO_LOCK		1
+#endif
+#ifndef UVC_AUDIO_PHI
+#define UVC_AUDIO_PHI		(-1)
+#endif
+#ifndef UVC_AUDIO_PHASESWEEP
+#define UVC_AUDIO_PHASESWEEP	0
+#endif
+#ifndef SWEEP_FRAMES
+#define SWEEP_FRAMES		44
+#endif
+#if UVC_AUDIO_LOCK
+static volatile int audio_phi = -1;		/* locked microframe, -1 = old scheme */
+static volatile unsigned int audio_lock_errs;	/* consecutive failed completions */
+#if UVC_AUDIO_PHASESWEEP
+static unsigned int phase_seq;
+#endif
+#endif
+
+/*
+ * UVC_AUDIO_TIMED=1 (default): one isochronous request per millisecond, armed
+ * from a timer at the right microframe, instead of a chain that re-arms on
+ * every completion.
+ *
+ * What the controller does (read from the firmware and confirmed by the
+ * captures): an armed request is looked at once, in the next microframe, and
+ * completes then whether or not it was sent. It is sent only if the frame
+ * number the bus driver wrote into it equals the microframe in which the host's
+ * IN token arrives. With the frame target set to "frame counter + 1", a
+ * request armed while the counter reads UVC_AUDIO_ARM_PHASE (mod 8) is the one
+ * that meets the host's poll. Every other request is wasted work: the chain
+ * used to arm 8 per millisecond, one of which was sent, and each completion was
+ * an interrupt plus the audio callback.
+ *
+ * The timer fires UVC_AUDIO_EARLY_US before the arming window, the packet is
+ * prepared, then the code waits (at most about a microframe) for the counter to
+ * reach the window and sends the request. The timer period is re-aimed from the
+ * instant of each arming, so the PSP's clock drifting against the host's never
+ * accumulates.
+ */
+#ifndef UVC_AUDIO_TIMED
+#define UVC_AUDIO_TIMED		1
+#endif
+#ifndef UVC_AUDIO_ARM_PHASE
+#define UVC_AUDIO_ARM_PHASE	0
+#endif
+/*
+ * UVC_AUDIO_ARM_AUTO=1: the arming microframe is measured at the start of every
+ * stream (the host polls in microframe phi; a request armed in phi - 1 is aimed
+ * at phi), because where the host polls changed between sessions. If the
+ * measurement is not clear, UVC_AUDIO_ARM_PHASE is used.
+ */
+/* arming microframe = measured poll microframe - UVC_AUDIO_ARM_OFFSET (the sweep
+ * showed measured 4 -> arming 2 delivers 96% of polls) */
+#ifndef UVC_AUDIO_ARM_OFFSET
+#define UVC_AUDIO_ARM_OFFSET	2
+#endif
+#ifndef UVC_AUDIO_ARM_AUTO
+#define UVC_AUDIO_ARM_AUTO	1
+#endif
+#ifndef UVC_AUDIO_EARLY_US
+#define UVC_AUDIO_EARLY_US	60
+#endif
+#ifndef UVC_AUDIO_EARLY_RELOCK_US
+#define UVC_AUDIO_EARLY_RELOCK_US	100
+#endif
+#ifndef UVC_AUDIO_RELOCK
+#define UVC_AUDIO_RELOCK	0
+#endif
+#if UVC_AUDIO_TIMED
+#if !UVC_AUDIO_CB
+#error "UVC_AUDIO_TIMED needs UVC_AUDIO_CB=1"
+#endif
+static volatile int audio_timed_run;
+static volatile int audio_slot_busy[AUDIO_CB_SLOTS];
+static volatile unsigned int audio_done_count;	/* completions seen, the watchdog reads it */
+static volatile int audio_arm_d = UVC_AUDIO_ARM_PHASE;
+static volatile int audio_meas_phi = -1;
+static volatile int audio_relock = UVC_AUDIO_RELOCK;	/* 1: the late-timer recovery and smoothing */
+/*
+ * UVC_AUDIO_ARMSWEEP=1: test build. The arming microframe steps through 0..7,
+ * 100 ms each, and every packet is a tag instead of audio: left sample =
+ * ((measured microframe + 1) << 8) | arming microframe, right sample =
+ * 0x4000 | sequence. Packets that reach the PC show which arming microframe the
+ * host accepts in this session.
+ */
+#ifndef UVC_AUDIO_ARMSWEEP
+#define UVC_AUDIO_ARMSWEEP	0
+#endif
+#if UVC_AUDIO_ARMSWEEP
+static unsigned int arm_sweep_calls, arm_sweep_seq;
+#endif
+static volatile unsigned int audio_arm_us;	/* time the arming window was reached */
+
+/* Wait until the controller's counter is in the arming window (bounded). */
+static void audio_wait_arm_phase(void)
+{
+	unsigned int t0 = sceKernelGetSystemTimeLow();
+
+	while (usbbus_frame_phase() != audio_arm_d &&
+	       sceKernelGetSystemTimeLow() - t0 < 300u)
+		;
+	audio_arm_us = sceKernelGetSystemTimeLow();
+}
+#endif
+
+/* Time of the last completion; only the timing experiments and the debug build read it. */
+#if UVC_DEBUG || UVC_AUDIO_SWEEP
+static unsigned int audio_last_done_us;
+#endif
+
+/* Runs in the bus driver's interrupt, up to once per microframe: keep it minimal. */
 static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 {
 	int idx = (int)(((const unsigned char *)req - (const unsigned char *)audio_req) /
 			sizeof(struct audio_req_slot));
-	int n = audio_trace_count;
+#if UVC_DEBUG || UVC_AUDIO_SWEEP
 	unsigned int now = sceKernelGetSystemTimeLow();
+#endif
+#if UVC_DEBUG
+	int n = audio_trace_count;
 
 	if (req->returnCode == 0 && audio_last_done_us != 0) {
 		unsigned int dt = now - audio_last_done_us;
@@ -489,10 +649,14 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 		audio_dt_sum += dt;
 		audio_dt_n++;
 	}
+#endif
+#if UVC_DEBUG || UVC_AUDIO_SWEEP
 	audio_last_done_us = now;
+#endif
 
 	if (idx < 0 || idx >= AUDIO_PKT_SLOTS)
 		return;
+#if UVC_DEBUG
 	if (n < AUDIO_TRACE_MAX) {
 		audio_trace[n].time_us = now;
 		audio_trace[n].slot = idx;
@@ -501,7 +665,59 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 		audio_trace[n].size = req->size;
 		audio_trace_count = n + 1;
 	}
+#endif
 	audio_req_rc[idx] = req->returnCode;
+#if UVC_AUDIO_TIMED
+	/* the timer arms the next request; this only gives the slot back */
+	if (idx < AUDIO_CB_SLOTS)
+		audio_slot_busy[idx] = 0;
+	audio_done_count++;
+	if (req->returnCode == 0)
+		AUSTAT(packets);
+	else if (req->returnCode != PSP_USB_RETCODE_CANCELTRANSMISSION &&
+		 req->returnCode != PSP_USB_RETCODE_CANCEL &&
+		 req->returnCode != PSP_USB_RETCODE_CANCEL_ALL)
+		AUSTAT(errors);
+	if (!audio_timed_run && audio_evflag >= 0)
+		sceKernelSetEventFlag(audio_evflag, 1u << idx);
+	return;
+#endif
+#if UVC_AUDIO_CB
+	audio_cb_count++;
+#if UVC_AUDIO_LOCK
+	if (audio_phi >= 0 && req->returnCode != PSP_USB_RETCODE_CANCELTRANSMISSION &&
+	    req->returnCode != PSP_USB_RETCODE_CANCEL &&
+	    req->returnCode != PSP_USB_RETCODE_CANCEL_ALL) {
+		/* every completion is one poll slot: queue the next at once, errors included */
+		if (req->returnCode == 0) {
+			AUSTAT(packets);
+			audio_lock_errs = 0;
+		} else {
+			AUSTAT(errors);
+			audio_lock_errs++;
+		}
+		if (audio_cb_run && audio_lock_errs < 64 && audio_submit((idx + 1) % AUDIO_CB_SLOTS) >= 0)
+			return;
+		audio_cb_inflight = 0;
+		if (audio_evflag >= 0)
+			sceKernelSetEventFlag(audio_evflag, 1u << idx);
+		return;
+	}
+#endif
+	if (req->returnCode == 0) {
+		AUSTAT(packets);
+		/* Queue the other slot, never the one the bus driver is still
+		 * finishing with. */
+		if (audio_cb_run && audio_submit((idx + 1) % AUDIO_CB_SLOTS) >= 0)
+			return;
+	} else if (req->returnCode != PSP_USB_RETCODE_CANCELTRANSMISSION &&
+		   req->returnCode != PSP_USB_RETCODE_CANCEL &&
+		   req->returnCode != PSP_USB_RETCODE_CANCEL_ALL) {
+		AUSTAT(errors);
+	}
+	/* the chain ends here; the audio thread restarts it if it should go on */
+	audio_cb_inflight = 0;
+#endif
 	if (audio_evflag >= 0)
 		sceKernelSetEventFlag(audio_evflag, 1u << idx);
 }
@@ -512,6 +728,12 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
  * poll. Measured on hardware: with the mask removed and "+ 1" kept, about 96% of
  * polls receive a packet (mask on: none; "+ 7": about 80%).
  */
+/* Priority of the thread that converts and sends video (0 = leave it as it is).
+ * A larger number is a lower priority. */
+#ifndef UVC_VIDEO_PRIORITY
+#define UVC_VIDEO_PRIORITY	0x40
+#endif
+
 #ifndef UVC_AUDIO_REPEAT
 #define UVC_AUDIO_REPEAT	1
 #endif
@@ -537,6 +759,12 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 #define UVC_AUDIO_FRAMESWEEP	0
 #endif
 #define FSW_COUNT		12
+#if UVC_AUDIO_CB
+_Static_assert(UVC_AUDIO_STRATEGY == 0, "UVC_AUDIO_CB needs the one-packet strategy");
+_Static_assert(UVC_AUDIO_REPEAT, "UVC_AUDIO_CB needs UVC_AUDIO_REPEAT=1");
+_Static_assert(!UVC_AUDIO_SWEEP && !UVC_AUDIO_FRAMESWEEP, "UVC_AUDIO_CB cannot run the sweeps");
+#endif
+_Static_assert(!UVC_AUDIO_LOCK || UVC_AUDIO_CB, "UVC_AUDIO_LOCK needs UVC_AUDIO_CB=1");
 #if UVC_AUDIO_SWEEP || UVC_AUDIO_FRAMESWEEP
 /*
  * Timing experiment (make UVC_AUDIO_SWEEP=1). A bus capture of the real stream
@@ -551,7 +779,9 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
  */
 #define SWEEP_PERIOD_US		1200u
 #define SWEEP_STEP_US		4u
+#ifndef SWEEP_FRAMES
 #define SWEEP_FRAMES		44
+#endif
 static unsigned int sweep_seq;
 #endif
 
@@ -560,6 +790,7 @@ static int audio_submit(int i)
 	const struct audio_strategy *st = &audio_strategies[audio_strategy_idx];
 	unsigned char *buf = st->pkts > 1 ? audio_big[i] : audio_pkt[i];
 	int bytes = 0;
+	int need_wb = 1;
 	int k, ret;
 
 #if UVC_AUDIO_FRAMESWEEP
@@ -610,6 +841,67 @@ static int audio_submit(int i)
 		bytes = SWEEP_FRAMES * AUDIO_FRAME_BYTES;
 	}
 #else
+#if UVC_AUDIO_TIMED
+	(void)k;
+	(void)st;
+	/* a fresh millisecond of audio per request, sized by the clock */
+#if UVC_AUDIO_ARMSWEEP
+	{
+		short *p = (short *)buf;
+		int n;
+
+		for (n = 0; n < SWEEP_FRAMES; n++) {
+			p[n * 2] = (short)(((audio_meas_phi + 1) << 8) | (audio_relock << 4) | audio_arm_d);
+			p[n * 2 + 1] = (short)(0x4000u | (arm_sweep_seq & 0x3FFFu));
+		}
+		arm_sweep_seq++;
+		bytes = SWEEP_FRAMES * AUDIO_FRAME_BYTES;
+	}
+#else
+	bytes = audio_pull(buf) * AUDIO_FRAME_BYTES;
+#endif
+#else
+#if UVC_AUDIO_LOCK
+	if (audio_phi >= 0) {
+#if UVC_AUDIO_PHASESWEEP
+		short *p = (short *)buf;
+		int n;
+
+		(void)k;
+		for (n = 0; n < SWEEP_FRAMES; n++) {
+			p[n * 2] = (short)(audio_phi + 1);
+			p[n * 2 + 1] = (short)(0x4000u | (phase_seq & 0x3FFFu));
+		}
+		phase_seq++;
+		bytes = SWEEP_FRAMES * AUDIO_FRAME_BYTES;
+#else
+		/*
+		 * A request completes every microframe but the host polls once per
+		 * millisecond, and only one request of each group of 8 is on the wire at
+		 * the poll. All 8 therefore carry the same millisecond of audio, and a
+		 * new one is taken after every 8th completion, so each poll gets exactly
+		 * one chunk. Cheap: a slot is only copied when it holds an older chunk.
+		 */
+		static unsigned char lchunk[AUDIO_PKT_BUF] __attribute__((aligned(64)));
+		static int lchunk_bytes;
+		static unsigned int lchunk_id, lcount;
+		static unsigned int lslot_chunk[AUDIO_PKT_SLOTS];
+
+		(void)k;
+		if (lchunk_bytes == 0 || (lcount++ & 7u) == 0) {
+			lchunk_bytes = audio_pull(lchunk) * AUDIO_FRAME_BYTES;
+			lchunk_id++;
+		}
+		if (lslot_chunk[i] != lchunk_id) {
+			memcpy(buf, lchunk, lchunk_bytes);
+			lslot_chunk[i] = lchunk_id;
+		} else {
+			need_wb = 0;
+		}
+		bytes = lchunk_bytes;
+#endif
+	} else
+#endif
 	for (k = 0; k < st->pkts; k++) {
 		int tries;
 
@@ -625,10 +917,20 @@ static int audio_submit(int i)
 			 */
 			static unsigned char chunk[AUDIO_PKT_BUF] __attribute__((aligned(64)));
 			static int chunk_bytes;
+			static unsigned int chunk_id;
+			static unsigned int slot_chunk[AUDIO_PKT_SLOTS];
 
-			if (chunk_bytes == 0 || audio_frames_ready() >= AUDIO_MIN_PKT_FRAMES)
+			if (chunk_bytes == 0 || audio_frames_ready() >= AUDIO_MIN_PKT_FRAMES) {
 				chunk_bytes = audio_pull(chunk) * AUDIO_FRAME_BYTES;
-			memcpy(buf, chunk, chunk_bytes);
+				chunk_id++;
+			}
+			/* A slot that already holds this chunk needs no copy and no cache write-back. */
+			if (slot_chunk[i] != chunk_id) {
+				memcpy(buf, chunk, chunk_bytes);
+				slot_chunk[i] = chunk_id;
+			} else {
+				need_wb = 0;
+			}
 			bytes = chunk_bytes;
 			continue;
 		}
@@ -639,9 +941,11 @@ static int audio_submit(int i)
 			sceKernelDelayThread(100);
 		bytes += audio_pull(buf + bytes) * AUDIO_FRAME_BYTES;
 	}
+#endif /* UVC_AUDIO_TIMED */
 #endif
 
-	sceKernelDcacheWritebackRange(buf, bytes);
+	if (need_wb)
+		sceKernelDcacheWritebackRange(buf, bytes);
 	audio_req[i].r = (struct UsbbdDeviceRequest){
 		.endpoint = &endpoints[AUDIO_ENDPOINT_INDEX],
 		.data = buf,
@@ -654,12 +958,339 @@ static int audio_submit(int i)
 		.unused = NULL,
 		.physicalAddress = NULL
 	};
+#if UVC_AUDIO_TIMED
+	audio_wait_arm_phase();
+#endif
 	ret = sceUsbbdReqSend(&audio_req[i].r);
+#if !UVC_AUDIO_CB
 	if (ret >= 0)
 		audio_pending |= 1u << i;
+#endif
 	return ret;
 }
 
+#if UVC_AUDIO_CB
+/* Stop the callback chain and wait until the bus driver has given the request back. */
+static void audio_cb_stop(void)
+{
+	int tries;
+
+	audio_cb_run = 0;
+	for (tries = 0; tries < 3 && audio_cb_inflight; tries++) {
+		SceUInt timeout = AUDIO_CANCEL_WAIT_US;
+		u32 bits = 0;
+
+		sceUsbbdReqCancelAll(&endpoints[AUDIO_ENDPOINT_INDEX]);
+		while (audio_cb_inflight) {
+			bits = 0;
+			if (sceKernelWaitEventFlag(audio_evflag, AUDIO_EV_ALL,
+						   PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR,
+						   &bits, &timeout) < 0)
+				break;
+		}
+	}
+	if (audio_cb_inflight)
+		LOG("audio: the queued request never completed after cancel\n");
+	audio_cb_inflight = 0;
+}
+
+#if UVC_AUDIO_LOCK && !UVC_AUDIO_TIMED
+/*
+ * Choose how the bus driver aims packets for this stream: lock them to the
+ * host's poll microframe if it can be found, otherwise fall back to the old
+ * every-microframe scheme. No request may be queued on the endpoint.
+ */
+static void audio_lock_setup(void)
+{
+	int phi;
+
+#if UVC_AUDIO_PHASESWEEP
+	phi = 0;
+#elif UVC_AUDIO_PHI >= 0
+	phi = UVC_AUDIO_PHI;
+#else
+	phi = usbbus_measure_phase(AUDIO_ENDPOINT_INDEX);
+#endif
+	audio_lock_errs = 0;
+	if (phi >= 0 && usbbus_phase_lock(phi) == 0) {
+		audio_phi = phi;
+		LOG("audio: locked to host poll microframe %d\n", phi);
+	} else {
+		audio_phi = -1;
+#if UVC_USBBUS_PATCH
+		usbbus_target_patch(UVC_USBBUS_ADD, UVC_USBBUS_MASK);
+#endif
+		LOG("audio: host poll microframe unknown, using the per-microframe scheme\n");
+	}
+}
+#endif
+
+#if UVC_AUDIO_TIMED
+static SceUID audio_alarm_id = -1;
+static int audio_timed_slot;
+static unsigned int tm_prev_entry, tm_prev_ret;
+static int tm_overhead;
+static int tm_stuck_run;	/* consecutive timer calls that found their slot still busy */
+#define TM_STUCK_CALLS	20
+
+/*
+ * Runs from the system timer, once per millisecond. Prepares and sends one
+ * request in the arming window, then returns the delay to the next call.
+ */
+static SceUInt audio_alarm(void *common)
+{
+	unsigned int entry = sceKernelGetSystemTimeLow();
+	int i = audio_timed_slot;
+	int k, next, early;
+
+	(void)common;
+	if (!audio_timed_run)
+		return 0;
+#if UVC_AUDIO_ARMSWEEP
+	{
+		unsigned int step = (arm_sweep_calls++ / 100u) & 15u;
+
+		audio_arm_d = (int)(step & 7u);
+		audio_relock = (int)(step >> 3);
+	}
+#endif
+	early = audio_relock ? UVC_AUDIO_EARLY_RELOCK_US : UVC_AUDIO_EARLY_US;
+	/* how much later than the returned delay the timer really fires */
+	if (tm_prev_entry != 0) {
+		int o = (int)((entry - tm_prev_entry) - tm_prev_ret);
+
+		if (audio_relock) {
+			/* smoothed, so one late call does not throw the next one off */
+			if (o < 0)
+				o = 0;
+			if (o > 400)
+				o = 400;
+			tm_overhead += (o - tm_overhead) / 4;
+		} else {
+			tm_overhead = o;
+		}
+	}
+	tm_prev_entry = entry;
+	audio_arm_us = 0;
+	/* microframes until the arming window opens (0 = inside it) */
+	k = audio_relock ? ((audio_arm_d - usbbus_frame_phase()) & 7) : 0;
+	if (k <= 2) {
+		if (!audio_slot_busy[i]) {
+			audio_slot_busy[i] = 1;
+			if (audio_submit(i) < 0)
+				audio_slot_busy[i] = 0;
+			else
+				audio_timed_slot = (i + 1) % AUDIO_CB_SLOTS;
+			tm_stuck_run = 0;
+		} else {
+			AUSTAT(stalls);
+			/* the slot never came back: hand it to the audio thread to cancel */
+			if (++tm_stuck_run == TM_STUCK_CALLS && audio_evflag >= 0)
+				sceKernelSetEventFlag(audio_evflag, AUDIO_EV_STUCK);
+		}
+		/* 1 ms after this arming, EARLY before the next window */
+		next = (int)((audio_arm_us != 0 ? audio_arm_us : entry) + 1000u - (unsigned int)early - entry) - tm_overhead;
+	} else {
+		/* far from the window: skip this millisecond and aim the next call at it */
+		AUSTAT(stalls);
+		next = k * 125 - 62 - early - tm_overhead;
+	}
+	if (next < (audio_relock ? 150 : 200))
+		next = audio_relock ? 150 : 200;
+	if (next > 2000)
+		next = 2000;
+	tm_prev_ret = (unsigned int)next;
+	return (SceUInt)next;
+}
+
+/* Runs while the host has the streaming interface open. */
+/* Take every request back and stop the timer. */
+static void audio_timed_stop(void)
+{
+	int tries;
+
+	audio_timed_run = 0;
+	if (audio_alarm_id >= 0) {
+		sceKernelCancelAlarm(audio_alarm_id);
+		audio_alarm_id = -1;
+	}
+	sceUsbbdReqCancelAll(&endpoints[AUDIO_ENDPOINT_INDEX]);
+	for (tries = 0; tries < 100 && (audio_slot_busy[0] || audio_slot_busy[1]); tries++)
+		sceKernelDelayThread(1000);
+	if (audio_slot_busy[0] || audio_slot_busy[1])
+		LOG("audio: a request never completed after cancel\n");
+	audio_slot_busy[0] = audio_slot_busy[1] = 0;
+}
+
+/* Measure the host's poll microframe (no request may be queued) and start the timer. */
+static void audio_timed_start(void)
+{
+	usbbus_target_patch(1, 0);	/* target = frame counter + 1, no interval mask */
+#if UVC_AUDIO_ARM_AUTO
+	{
+		/* the measurement is sometimes inconclusive (video traffic at stream
+		 * start): retry until it is clear rather than using a guessed phase */
+		int phi = -1, n;
+
+		for (n = 0; n < 40 && phi < 0 && audio_run && audio_streaming; n++) {
+			phi = usbbus_measure_phase(AUDIO_ENDPOINT_INDEX);
+			if (phi < 0)
+				sceKernelDelayThread(25000);
+		}
+		audio_meas_phi = phi;
+		audio_arm_d = phi >= 0 ? ((phi - UVC_AUDIO_ARM_OFFSET) & 7) : UVC_AUDIO_ARM_PHASE;
+		LOG("audio: host poll microframe %d, arming in %d\n", phi, audio_arm_d);
+	}
+#endif
+	audio_slot_busy[0] = audio_slot_busy[1] = 0;
+	audio_timed_slot = 0;
+	tm_prev_entry = 0;
+	tm_prev_ret = 0;
+	tm_overhead = 0;
+	tm_stuck_run = 0;
+	audio_timed_run = 1;
+	audio_alarm_id = sceKernelSetAlarm(2000, audio_alarm, NULL);
+	if (audio_alarm_id < 0) {
+		LOG("audio: sceKernelSetAlarm failed: 0x%08X\n", (unsigned)audio_alarm_id);
+		audio_timed_run = 0;
+	}
+}
+
+/*
+ * Runs while the host has the streaming interface open. A watchdog checks every
+ * 20 ms that requests are still completing; if they stop (a hung request, a
+ * lost timer, a failing send), everything is cancelled, the host's poll
+ * microframe is measured again and the timer starts over.
+ */
+static void audio_stream_session(void)
+{
+	u32 bits = 0;
+	unsigned int seen, idle = 0;
+	int restart;
+
+	sceKernelPollEventFlag(audio_evflag, AUDIO_EV_ALL | AUDIO_EV_STUCK, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits);
+	audio_capture_set_active(1);
+	audio_timed_start();
+	seen = audio_done_count;
+
+	while (audio_run && audio_streaming && audio_timed_run) {
+		SceUInt timeout = 20000;
+
+		bits = 0;
+		sceKernelWaitEventFlag(audio_evflag, AUDIO_EV_ALL | AUDIO_EV_STUCK,
+				       PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, &timeout);
+		restart = (bits & AUDIO_EV_STUCK) != 0;
+		if (audio_done_count != seen) {
+			seen = audio_done_count;
+			idle = 0;
+		} else if (++idle >= 2) {
+			restart = 1;
+		}
+		if (restart && audio_run && audio_streaming) {
+			audio_timed_stop();
+			audio_timed_start();
+			seen = audio_done_count;
+			idle = 0;
+		}
+	}
+
+	/* stop the timer, then get the requests back before their buffers are reused */
+	audio_timed_stop();
+	audio_capture_set_active(0);
+}
+#else
+/* Runs while the host has the streaming interface open. */
+static void audio_stream_session(void)
+{
+	static int logged_submit_err;
+	unsigned int last_count;
+	u32 bits = 0;
+	int ret;
+#if UVC_AUDIO_LOCK
+	int stall_run = 0;
+#if UVC_AUDIO_PHASESWEEP
+	int sweep_phi = 0;
+#endif
+#endif
+
+	/* completions left over from an earlier session */
+	sceKernelPollEventFlag(audio_evflag, AUDIO_EV_ALL, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits);
+#if UVC_AUDIO_LOCK
+	audio_lock_setup();
+#elif UVC_USBBUS_PATCH
+	usbbus_target_patch(UVC_USBBUS_ADD, UVC_USBBUS_MASK);
+#endif
+	audio_capture_set_active(1);
+	audio_cb_count = 0;
+	last_count = 0;
+
+	while (audio_run && audio_streaming) {
+#if UVC_AUDIO_LOCK
+		/* a locked chain completes every millisecond: a short silence means it is stuck */
+		SceUInt timeout = UVC_AUDIO_PHASESWEEP ? 100000 : (audio_phi >= 0 ? 30000 : AUDIO_WAIT_US);
+#else
+		SceUInt timeout = AUDIO_WAIT_US;
+#endif
+
+		if (!audio_cb_inflight) {
+			/* (re)start the chain; the callback keeps it going */
+			audio_cb_run = 1;
+			audio_cb_inflight = 1;
+			ret = audio_submit(0);
+			if (ret < 0) {
+				audio_cb_inflight = 0;
+				AUSTAT(submit_errors);
+				if (!logged_submit_err) {
+					logged_submit_err = 1;
+					LOG("audio: sceUsbbdReqSend on the isochronous endpoint failed: 0x%08X\n", ret);
+				}
+				sceKernelDelayThread(AUDIO_RETRY_US);
+				continue;
+			}
+		}
+
+		bits = 0;
+		ret = sceKernelWaitEventFlag(audio_evflag, AUDIO_EV_ALL,
+					     PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, &timeout);
+		if (ret < 0) {
+#if UVC_AUDIO_PHASESWEEP
+			/* next microframe: stop the chain, retarget, restart at the top */
+			audio_cb_stop();
+			sweep_phi = (sweep_phi + 1) & 7;
+			if (usbbus_phase_lock(sweep_phi) == 0)
+				audio_phi = sweep_phi;
+			last_count = audio_cb_count;
+			continue;
+#endif
+			/* nothing woke us: fine while completions keep arriving */
+			if (audio_cb_inflight && audio_cb_count == last_count) {
+				AUSTAT(stalls);
+				audio_cb_stop();	/* restarted at the top of the loop */
+#if UVC_AUDIO_LOCK
+				/* the host's phase may have changed: measure it again */
+				if (++stall_run >= 3) {
+					stall_run = 0;
+					audio_lock_setup();
+				}
+#endif
+			} else {
+#if UVC_AUDIO_LOCK
+				stall_run = 0;
+#endif
+			}
+			last_count = audio_cb_count;
+			continue;
+		}
+		if (!audio_cb_inflight && audio_run && audio_streaming)
+			sceKernelDelayThread(2000);	/* the chain ended on its own; do not spin */
+	}
+
+	/* The request and its buffer must not be reused while the bus driver owns them. */
+	audio_cb_stop();
+	audio_capture_set_active(0);
+}
+#endif /* UVC_AUDIO_TIMED */
+#else
 /* Cancel what is queued and wait until the bus driver has given every request back. */
 static void audio_drain_queue(void)
 {
@@ -713,7 +1344,7 @@ static void audio_stream_session(void)
 					break;
 			}
 			if (audio_pending == 0) {
-				audio_usb_stats.submit_errors++;
+				AUSTAT(submit_errors);
 				if (!logged_submit_err) {
 					logged_submit_err = 1;
 					LOG("audio: sceUsbbdReqSend on the isochronous endpoint failed: 0x%08X\n", ret);
@@ -732,7 +1363,7 @@ static void audio_stream_session(void)
 					     PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, &timeout);
 		if (ret < 0) {
 			/* queued, but the host is not collecting */
-			audio_usb_stats.stalls++;
+			AUSTAT(stalls);
 			if (audio_strategy_ok < AUDIO_STRAT_MIN_OK &&
 			    audio_strategy_idx + 1 < AUDIO_STRATEGY_COUNT) {
 				LOG("audio: strategy %d (%s) stalled after %u completion(s); trying the next\n",
@@ -765,20 +1396,20 @@ static void audio_stream_session(void)
 			if (rc != 0) {
 				static int last_rc;
 
-				audio_usb_stats.errors++;
+				AUSTAT(errors);
 				if (rc != last_rc) {
 					last_rc = rc;
 					LOG("audio: packet completed with error 0x%08X\n", rc);
 				}
 			} else {
-				audio_usb_stats.packets++;
+				AUSTAT(packets);
 				audio_strategy_ok++;
 			}
 			if (!audio_run || !audio_streaming)
 				continue;
 			ret = audio_submit(i);
 			if (ret < 0) {
-				audio_usb_stats.submit_errors++;
+				AUSTAT(submit_errors);
 				if (!logged_submit_err) {
 					logged_submit_err = 1;
 					LOG("audio: requeue failed: 0x%08X\n", ret);
@@ -791,6 +1422,7 @@ static void audio_stream_session(void)
 	audio_capture_set_active(0);
 	audio_drain_queue();
 }
+#endif /* UVC_AUDIO_CB */
 
 static int audio_thread(SceSize args, void *argp)
 {
@@ -846,6 +1478,9 @@ static void audio_usb_stop(void)
 
 	audio_run = 0;
 	audio_streaming = 0;
+#if UVC_AUDIO_CB
+	audio_cb_run = 0;	/* no more requests once teardown has begun */
+#endif
 	if (evid >= 0)
 		sceKernelSetEventFlag(evid, AUDIO_EV_WAKE);
 	if (thid >= 0) {
@@ -1115,6 +1750,44 @@ static int uvc_wait_chunk_sent(void)
 	return 0;
 }
 
+/*
+ * UVC_VIDEO_GUARD=1 (default): keep the video thread's USB submits away from the
+ * audio arming instant. The audio request is armed from a timer interrupt once per
+ * millisecond and has to land in one 125 us microframe; a video submit (bus driver
+ * work, possibly with interrupts off) or the completion interrupt it triggers
+ * landing at that instant can make the timer late, and a late arm is a lost
+ * millisecond of audio. The submit is therefore held back, for at most a few
+ * hundred microseconds, while the next arming instant is close. Costs video
+ * nothing measurable: a chunk is only ever delayed when it would have collided.
+ * UVC_VIDEO_GUARD=0 disables it. Untested on hardware.
+ */
+#ifndef UVC_VIDEO_GUARD
+#define UVC_VIDEO_GUARD	1
+#endif
+#if UVC_AUDIO && UVC_AUDIO_TIMED && UVC_VIDEO_GUARD
+#define VG_BEFORE_US	150u	/* the timer fires EARLY_US before the window; keep clear of that too */
+#define VG_AFTER_US	60u
+#define VG_TRIES	6
+static void video_wait_audio_quiet(void)
+{
+	int n;
+
+	for (n = 0; n < VG_TRIES; n++) {
+		unsigned int arm = audio_arm_us;
+		unsigned int ph;
+
+		if (!audio_timed_run || arm == 0)
+			return;
+		ph = (sceKernelGetSystemTimeLow() - arm) % 1000u;
+		if (ph >= VG_AFTER_US && ph < 1000u - VG_BEFORE_US)
+			return;
+		sceKernelDelayThread(25);
+	}
+}
+#else
+static inline void video_wait_audio_quiet(void) { }
+#endif
+
 static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int fbpixelformat,
 				       unsigned int *csc_us, unsigned int *send_us)
 {
@@ -1142,7 +1815,9 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 		const unsigned char *src = (const unsigned char *)fbaddr +
 			(size_t)chunk * UVC_CHUNK_ROWS * fbstride * bytes_per_pixel;
 		unsigned char *dst = &buf[UVC_PAYLOAD_HEADER_SIZE];
+#if UVC_DEBUG
 		unsigned int t0, t1;
+#endif
 
 		buf[0] = UVC_PAYLOAD_HEADER_SIZE;
 		buf[1] = UVC_STREAM_EOH;
@@ -1151,7 +1826,9 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 		if (chunk == UVC_FRAME_CHUNKS - 1)
 			buf[1] |= UVC_STREAM_EOF;
 
+#if UVC_DEBUG
 		t0 = sceKernelGetSystemTimeLow();
+#endif
 		switch (fbpixelformat) {
 		case PSP_DISPLAY_PIXEL_FORMAT_8888:
 			r8g8b8a8_to_yuy2(src, dst, fbstride, UVC_FRAME_W, UVC_CHUNK_ROWS);
@@ -1167,8 +1844,10 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 			break;
 		}
 		sceKernelDcacheWritebackRange(buf, UVC_CHUNK_SIZE);
+#if UVC_DEBUG
 		t1 = sceKernelGetSystemTimeLow();
 		*csc_us += t1 - t0;
+#endif
 
 		/* Shutdown (module_stop / module_reboot_before) may start at any moment:
 		 * never queue another request once it has. */
@@ -1181,7 +1860,9 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 		/* The previous chunk was on the wire while this one was converted. */
 		if (in_flight) {
 			ret = uvc_wait_chunk_sent();
+#if UVC_DEBUG
 			*send_us += sceKernelGetSystemTimeLow() - t1;
+#endif
 			in_flight = 0;
 			if (ret != 0)
 				return ret < 0 ? ret : 0;
@@ -1199,18 +1880,23 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 			.unused = NULL,
 			.physicalAddress = NULL
 		};
+		video_wait_audio_quiet();
 		ret = sceUsbbdReqSend(&req[chunk % TX_BUF_COUNT]);
 		if (ret < 0)
 			return ret;
 		in_flight = 1;
 	}
 
+#if UVC_DEBUG
 	{
 		unsigned int t = sceKernelGetSystemTimeLow();
 
 		ret = uvc_wait_chunk_sent();
 		*send_us += sceKernelGetSystemTimeLow() - t;
 	}
+#else
+	ret = uvc_wait_chunk_sent();
+#endif
 	return ret < 0 ? ret : 0;
 }
 
@@ -1247,6 +1933,16 @@ static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, in
 	return 0;
 }
 
+/*
+ * At most this many frames per second are captured and sent (the display runs at
+ * 60 Hz, so it is 60 / n vblanks per frame). Every skipped frame is conversion
+ * and USB work the game gets back.
+ */
+#ifndef UVC_MAX_FPS
+#define UVC_MAX_FPS		30
+#endif
+#define UVC_VBLANK_DIV		((UVC_MAX_FPS) >= 60 ? 1 : 60 / (UVC_MAX_FPS))
+
 struct stream_stats {
 	unsigned int frames;
 	unsigned int errors;
@@ -1257,7 +1953,9 @@ struct stream_stats {
 static int send_frame(struct stream_stats *stats)
 {
 	static int fid = 0;
+#if UVC_DEBUG
 	static int last_w = -1, last_stride = -1, last_fmt = -1;
+#endif
 
 	int ret;
 	void *fbaddr = NULL;
@@ -1272,6 +1970,7 @@ static int send_frame(struct stream_stats *stats)
 
 	/* The scanout address flips between the game's two buffers every frame;
 	 * only a change of geometry or format is worth a log line. */
+#if UVC_DEBUG
 	if (fbwidth != last_w || fbstride != last_stride || fbpixelformat != last_fmt) {
 		LOG("Display mode: addr %p, w %d, stride %d, pixel format %d\n",
 		    fbaddr, fbwidth, fbstride, fbpixelformat);
@@ -1279,6 +1978,7 @@ static int send_frame(struct stream_stats *stats)
 		last_stride = fbstride;
 		last_fmt = fbpixelformat;
 	}
+#endif
 
 	switch (uvc_probe_control_setting.bFormatIndex) {
 	case FORMAT_INDEX_UNCOMPRESSED_YUY2:
@@ -1294,9 +1994,13 @@ static int send_frame(struct stream_stats *stats)
 	if (ret < 0)
 		return ret;
 
+#if UVC_DEBUG
 	stats->frames++;
 	stats->csc_us_total += csc_us;
 	stats->send_us_total += send_us;
+#else
+	(void)stats;
+#endif
 	fid ^= 1;
 
 	return 0;
@@ -1426,7 +2130,10 @@ static void uvc_usb_degrade(struct uvc_state *st, int level)
 static int uvc_run(struct uvc_state *st)
 {
 	struct stream_stats stats = {0};
+#if UVC_DEBUG
 	unsigned int stats_t0;
+#endif
+	unsigned int vblank_count = 0;
 	int last_usb_state = -1;
 	int degrade_level = 0;
 	unsigned int enum_bad_since = 0;
@@ -1509,7 +2216,9 @@ static int uvc_run(struct uvc_state *st)
 		return ret;
 	st->activated = 1;
 
+#if UVC_DEBUG
 	stats_t0 = sceKernelGetSystemTimeLow();
+#endif
 
 	while (run) {
 		int usb_state;
@@ -1550,10 +2259,19 @@ static int uvc_run(struct uvc_state *st)
 		}
 #endif
 
-		if ((usb_state & PSP_USB_STATUS_CONNECTION_ESTABLISHED) && stream) {
+		if ((usb_state & PSP_USB_STATUS_CONNECTION_ESTABLISHED) && stream
+#if UVC_VBLANK_DIV > 1
+		    && ++vblank_count >= UVC_VBLANK_DIV
+#endif
+		    ) {
+#if UVC_VBLANK_DIV > 1
+			vblank_count = 0;
+#endif
 			ret = send_frame(&stats);
 			if (ret < 0) {
+#if UVC_DEBUG
 				stats.errors++;
+#endif
 				/* Report each distinct error once, then count the repeats. */
 				if (ret != last_frame_err) {
 					LOG("Frame error 0x%08X (%u identical error(s) suppressed before)\n",
@@ -1568,6 +2286,7 @@ static int uvc_run(struct uvc_state *st)
 			}
 		}
 
+#if UVC_DEBUG
 		if ((unsigned int)(sceKernelGetSystemTimeLow() - stats_t0) >= STATS_PERIOD_US) {
 			if (stats.frames || stats.errors) {
 				unsigned int n = stats.frames ? stats.frames : 1;
@@ -1638,6 +2357,7 @@ static int uvc_run(struct uvc_state *st)
 			memset(&stats, 0, sizeof(stats));
 			stats_t0 = sceKernelGetSystemTimeLow();
 		}
+#endif /* UVC_DEBUG */
 	}
 
 	return 0;
@@ -1649,6 +2369,10 @@ int main(int argc, char *argv[])
 	int ret;
 
 	main_thid = sceKernelGetThreadId();
+#if UVC_VIDEO_PRIORITY
+	/* The game comes first: capture and conversion only use what it leaves over. */
+	sceKernelChangeThreadPriority(0, UVC_VIDEO_PRIORITY);
+#endif
 
 	/* Not fatal: without a log the plugin still streams, it just cannot report. */
 	log_init(argc > 0 ? argv[0] : NULL);

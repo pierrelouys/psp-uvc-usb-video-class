@@ -49,10 +49,24 @@ an audio input ("line in") in OBS, mpv, ffmpeg, etc. No driver is needed.
 * The audio streaming endpoint is a standard 9-byte UAC 1.0 isochronous
   endpoint descriptor (bRefresh and bSynchAddress included), laid out the way the
   PSP bus driver expects (7 bytes inline, the rest in the extension).
-* Isochronous audio only reaches the host because the plugin patches two
-  instructions of the PSP's USB bus driver (sceUSB_Driver) at run time, after checking they
-  are the expected ones: the stock frame targeting made nearly every packet miss the
-  host's poll.
+* How the PSP sends an isochronous packet (read from the firmware's sceUSB_Driver): the
+  controller sends a descriptor's data only if the frame number written into it equals the
+  frame counter (in microframes) when the host's IN token arrives; otherwise the host gets
+  an empty packet. The bus driver writes `(FN+1) | ((1<<(bInterval-1))-1)`, which is never
+  the microframe the host polls in. The host polls once per 8 microframes, in microframe
+  `phi` of each frame.
+* So the plugin patches three instructions of sceUSB_Driver at run time (after checking
+  the original ones) so the target is `((FN + 8 - phi) & ~7) | phi`: always the next
+  poll slot, whenever in the previous millisecond the request is armed. At the start of
+  every stream `phi` is measured from the controller itself (the IN-token bit of the
+  endpoint status register against the frame counter). One request per millisecond then
+  carries one new millisecond of audio. If the measurement gives no clear answer, the older
+  scheme is used (a request per microframe, the same audio repeated).
+* `make UVC_AUDIO_PHI=n` forces `phi` instead of measuring it. `make UVC_AUDIO_PHASESWEEP=1`
+  steps `phi` through 0..7, 100 ms each, sending tagged test packets instead of audio
+  (left sample = phi + 1, right sample = 0x4000 | sequence); in a capture, the packets
+  that arrive show which `phi` the host polls in. `make UVC_AUDIO_LOCK=0` restores the
+  older scheme.
 * Audio and video are separate USB functions: they are not
   synchronised by the plugin. Expect the audio to be a few tens of ms ahead of
   the picture; most capture software has an audio delay setting.
@@ -104,3 +118,39 @@ You can use OBS to capture/live-stream the incoming video from the PSP.
 * Check `uvc.log` first: it says which step failed and with which error code.
 * Remember that if anything goes wrong (like the PSP not booting) you can always press R at boot to enter recovery mode.
 
+## Building
+
+`./build.sh` builds both plugins into `dist/`:
+
+* `uvc.prx`: no diagnostics at all. No logger, no counters, no timers, no beep. Use this one.
+* `uvc_debug.prx`: the same code plus the logger (`uvc_debug.log` next to the plugin),
+  statistics, traces and the start-of-stream beep.
+
+Either one alone: `make UVC_DEBUG=0` or `make UVC_DEBUG=1`.
+
+Settings that trade video and audio against the game (Makefile):
+
+* `UVC_MAX_FPS` (30): cap on captured frames per second.
+* `UVC_VIDEO_PRIORITY` (0x40): priority of the conversion/send thread; a bigger number is
+  lower, so the game wins.
+* `UVC_AUDIO_PRIORITY` (0x1C): priority of the audio thread. By default
+  (`UVC_AUDIO_CB=1`) the isochronous request is re-queued from its own completion
+  callback, so this thread only starts, stops and watches the stream and its priority
+  hardly matters. `UVC_AUDIO_CB=0` brings back the older loop where this thread wakes for
+  every USB microframe.
+
+
+## Video guard (UVC_VIDEO_GUARD)
+
+With `UVC_AUDIO_TIMED`, video USB submits are held back (a few hundred microseconds at most)
+when they would land at the audio arming instant, so a busy video stream cannot make the
+timer late. `make UVC_VIDEO_GUARD=0` turns it off. Not tested on hardware.
+
+## Audio timing (UVC_AUDIO_TIMED)
+
+The PSP's USB controller looks at an armed isochronous request once, in the next
+microframe, and completes it whether or not it was sent. It is sent only if the
+frame number written into it matches the microframe of the host's IN token. The
+plugin therefore arms one request per millisecond, from a timer, in the microframe
+that meets the host's poll (measured at each stream start; `UVC_AUDIO_ARM_AUTO=0` uses `UVC_AUDIO_ARM_PHASE`, default 0), instead of arming one per
+microframe. `make UVC_AUDIO_TIMED=0 UVC_AUDIO_LOCK=1` selects the earlier design.

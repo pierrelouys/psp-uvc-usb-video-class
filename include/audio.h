@@ -1,6 +1,10 @@
 #ifndef UVC_AUDIO_H
 #define UVC_AUDIO_H
 
+#ifndef UVC_DEBUG
+#define UVC_DEBUG 0
+#endif
+
 /*
  * Game audio capture.
  *
@@ -20,6 +24,7 @@
 #define AUDIO_RING_FRAMES	4096
 #define AUDIO_RING_BYTES	(AUDIO_RING_FRAMES * AUDIO_FRAME_BYTES)
 
+#if UVC_DEBUG
 struct audio_stats {
 	unsigned int hooks_mask;	/* bit n = hook n installed */
 	unsigned int calls;		/* hooked output calls seen while active */
@@ -64,6 +69,8 @@ struct audio_probe {
 	unsigned int scanned;		/* words scanned per base */
 };
 void audio_probe_table(struct audio_probe *out);
+void audio_get_stats(struct audio_stats *out);
+#endif /* UVC_DEBUG */
 
 /*
  * Install the hooks. ring is AUDIO_RING_BYTES of memory (NULL: no capture,
@@ -80,6 +87,18 @@ void audio_capture_shutdown(void);
  * -1 if the firmware's code is not the expected one. */
 int usbbus_target_patch(int add, int use_mask);
 
+/* Make the bus driver target every isochronous packet at the next microframe
+ * (0..7) in which the host polls the endpoint, whenever it is armed. */
+int usbbus_phase_lock(int phi);
+
+/* Measure that microframe for IN endpoint ep from the controller's own
+ * registers. Returns 0..7, or -1 if there is no clear answer. Call with no
+ * request queued on the endpoint. */
+int usbbus_measure_phase(int ep);
+
+/* Microframe (0..7) the controller's frame counter shows right now. */
+int usbbus_frame_phase(void);
+
 /* Only mix while a host is actually reading the audio stream. */
 void audio_capture_set_active(int on);
 
@@ -94,7 +113,5 @@ int audio_frames_ready(void);
 
 /* Don't send a packet smaller than this unless the stream is stopping. */
 #define AUDIO_MIN_PKT_FRAMES	40
-
-void audio_get_stats(struct audio_stats *out);
 
 #endif

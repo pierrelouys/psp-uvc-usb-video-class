@@ -31,6 +31,17 @@
 #include "audio.h"
 #include "log.h"
 
+#if UVC_DEBUG
+#define STAT_INC(f)		(stats.f++)
+#define STAT_ADD(f, n)		(stats.f += (n))
+#define STAT_OR(f, n)		(stats.f |= (n))
+#else
+#define STAT_INC(f)		((void)0)
+#define STAT_ADD(f, n)		((void)0)
+#define STAT_OR(f, n)		((void)0)
+#endif
+#include "log.h"
+
 /* Provided by stubs/LoadCoreForKernel.S (kernel import). */
 extern SceModule *sceKernelFindModuleByName(const char *modname);
 
@@ -94,7 +105,9 @@ struct chan {
 static struct chan chans[AUDIO_CHAN_COUNT];
 static int src_rate = AUDIO_RATE;
 
+#if UVC_DEBUG
 static struct audio_stats stats;
+#endif
 
 /* Start-up self-test: a short beep at the head of every stream the host opens,
  * so "the host receives samples" can be told apart from "the game was silent".
@@ -107,10 +120,12 @@ static struct audio_stats stats;
 #define BEEP_LEVEL		8000
 static int beep_left;
 static int beep_phase;
+#if UVC_DEBUG
 static unsigned int peak_in_acc, peak_out_acc;
 
 static struct audio_event events[AUDIO_EVENTS_MAX];
 static volatile int event_count;
+#endif
 
 enum {
 	H_ChReserve, H_SetChannelDataLen, H_ChangeChannelConfig, H_Output, H_OutputBlocking,
@@ -118,12 +133,13 @@ enum {
 	H_Output2Reserve, H_Output2OutputBlocking, H_Output2ChangeLength, H_COUNT
 };
 
+#if UVC_DEBUG
 /* Count every wrapper entry, and remember the first few with their arguments. */
 static void rec(int hook, int a0, int a1, int a2, int ret)
 {
 	int n;
 
-	stats.wrapper_calls[hook]++;
+	STAT_INC(wrapper_calls[hook]);
 	n = event_count;
 	if (n >= AUDIO_EVENTS_MAX)
 		return;
@@ -136,6 +152,9 @@ static void rec(int hook, int a0, int a1, int a2, int ret)
 	events[n].active = active;
 	event_count = n + 1;
 }
+#else
+#define rec(hook, a0, a1, a2, ret)	((void)0)
+#endif
 
 /* Originals, filled in before the matching syscall is patched. */
 static int (*orig_ChReserve)(int, int, int);
@@ -233,13 +252,13 @@ static void mix_in(const void *buf, int frames, int mono, int who, int lvol, int
 		rvol = 0;
 	if (rvol > AUDIO_VOL_MAX)
 		rvol = AUDIO_VOL_MAX;
-	stats.calls++;
-	stats.channels_seen |= 1u << who;
+	STAT_INC(calls);
+	STAT_OR(channels_seen, 1u << who);
 	if (lvol == 0 && rvol == 0)
 		return;
 
 	if (!ram_buf_ok(buf, mono ? frames * 2 : frames * 4)) {
-		stats.bad_ptr++;
+		STAT_INC(bad_ptr);
 		return;
 	}
 
@@ -259,7 +278,7 @@ static void mix_in(const void *buf, int frames, int mono, int who, int lvol, int
 	if (!c->valid || (int)(c->next - pos) > AUDIO_CHAN_AHEAD ||
 	    (int)(pos - c->next) > AUDIO_CHAN_BEHIND) {
 		if (c->valid)
-			stats.chan_resyncs++;
+			STAT_INC(chan_resyncs);
 		c->next = pos;
 		c->valid = 1;
 	}
@@ -276,16 +295,16 @@ static void mix_in(const void *buf, int frames, int mono, int who, int lvol, int
 		horizon = 0;
 	if (skip > out_frames)
 		skip = out_frames;
-	stats.frames_late += (unsigned int)skip;
+	STAT_ADD(frames_late, (unsigned int)skip);
 	if (out_frames > horizon) {
-		stats.frames_overflow += (unsigned int)(out_frames - (horizon > skip ? horizon : skip));
+		STAT_ADD(frames_overflow, (unsigned int)(out_frames - (horizon > skip ? horizon : skip)));
 		out_frames = horizon;
 	}
 	sceKernelCpuResumeIntr(intr);
 
 	if (skip >= out_frames)
 		return;
-	stats.frames_in += (unsigned int)(out_frames - skip);
+	STAT_ADD(frames_in, (unsigned int)(out_frames - skip));
 
 	/*
 	 * Interrupts are on again. The read cursor is AUDIO_LAG_FRAMES behind
@@ -332,6 +351,7 @@ static void mix_in(const void *buf, int frames, int mono, int who, int lvol, int
 			r = -32768;
 		ring[idx] = sat_add(ring[idx], (short)l);
 		ring[idx + 1] = sat_add(ring[idx + 1], (short)r);
+#if UVC_DEBUG
 		{
 			unsigned int al = (unsigned int)(l < 0 ? -l : l);
 			unsigned int ar = (unsigned int)(r < 0 ? -r : r);
@@ -341,6 +361,7 @@ static void mix_in(const void *buf, int frames, int mono, int who, int lvol, int
 			if (ar > peak_in_acc)
 				peak_in_acc = ar;
 		}
+#endif
 	}
 }
 
@@ -362,7 +383,7 @@ static void capture_hw(int ch, int lvol, int rvol, void *buf, int ret)
 		return;
 	frames = pick_frames(chans[ch].samples, ret);
 	if (frames <= 0) {
-		stats.unknown_len++;
+		STAT_INC(unknown_len);
 		return;
 	}
 	mix_in(buf, frames, chans[ch].mono, ch, lvol, rvol, AUDIO_RATE);
@@ -376,7 +397,7 @@ static void capture_src(int vol, void *buf, int ret, int mono, int rate)
 		return;
 	frames = pick_frames(chans[AUDIO_CHAN_SRC].samples, ret);
 	if (frames <= 0) {
-		stats.unknown_len++;
+		STAT_INC(unknown_len);
 		return;
 	}
 	mix_in(buf, frames, mono, AUDIO_CHAN_SRC, vol, vol, rate);
@@ -618,8 +639,10 @@ int audio_capture_init(void *ring_mem)
 	if (hooks_in_place)
 		return hooks_in_place;
 
+#if UVC_DEBUG
 	memset(&stats, 0, sizeof(stats));
 	event_count = 0;
+#endif
 	memset(chans, 0, sizeof(chans));
 	src_rate = AUDIO_RATE;
 	ring = (short *)ring_mem;
@@ -662,7 +685,7 @@ int audio_capture_init(void *ring_mem)
 		*hooks[i].orig = func;		/* before the patch: the wrapper may run at once */
 		patch_syscall(func, hooks[i].wrapper);
 		hooks[i].installed = 1;
-		stats.hooks_mask |= 1u << i;
+		STAT_OR(hooks_mask, 1u << i);
 		n++;
 		LOG("audio: hooked %s (%p -> %p)\n", hooks[i].name, func, hooks[i].wrapper);
 		log_flush();
@@ -671,6 +694,7 @@ int audio_capture_init(void *ring_mem)
 	sceKernelDcacheWritebackInvalidateAll();
 	sceKernelIcacheInvalidateAll();
 
+#if UVC_DEBUG
 	{
 		struct audio_probe pr;
 
@@ -680,6 +704,7 @@ int audio_capture_init(void *ring_mem)
 		    pr.wrappers[1], pr.origs[1]);
 		log_flush();
 	}
+#endif
 	hooks_in_place = n;
 	LOG("audio: %d of %d sceAudio hooks installed (mask 0x%03X)\n", n, HOOK_COUNT, stats.hooks_mask);
 	return n;
@@ -730,12 +755,15 @@ void audio_capture_shutdown(void)
 #define USBBUS_MASK_NONE	0x00c02025u	/* or a0, a2, zero */
 
 static volatile u32 *usbbus_add;
+static volatile u32 *usbbus_next;
 static volatile u32 *usbbus_mask;
 
-int usbbus_target_patch(int add, int use_mask)
-{
-	u32 intr;
+/* instruction words used by the phase-locked target (see usbbus_phase_lock) */
+#define USBBUS_ORI_T4_A2_7	0x34CC0007u	/* ori  t4, a2, 7 */
+#define USBBUS_XORI_A0_T4(x)	(0x39840000u | ((u32)(x) & 0xFFFFu))	/* xori a0, t4, x */
 
+static int usbbus_find(void)
+{
 	if (usbbus_state == 0) {
 		SceModule *m = sceKernelFindModuleByName("sceUSB_Driver");
 
@@ -747,6 +775,7 @@ int usbbus_target_patch(int add, int use_mask)
 			if (a[0] == USBBUS_ADD_ORIG && a[1] == USBBUS_NEXT_ORIG &&
 			    k[0] == USBBUS_MASK_ORIG) {
 				usbbus_add = a;
+				usbbus_next = a + 1;
 				usbbus_mask = k;
 				usbbus_state = 1;
 				LOG("usb: sceUSB_Driver at %p, frame target instructions found\n", (void *)m);
@@ -758,25 +787,119 @@ int usbbus_target_patch(int add, int use_mask)
 			LOG("usb: sceUSB_Driver not found; not patching\n");
 		}
 	}
-	if (usbbus_state != 1)
-		return -1;
+	return usbbus_state == 1 ? 0 : -1;
+}
 
-	intr = sceKernelCpuSuspendIntr();
-	*usbbus_add = 0x27060000u | ((u32)add & 0xFFFFu);
-	*usbbus_mask = use_mask ? USBBUS_MASK_ORIG : USBBUS_MASK_NONE;
+static void usbbus_write(u32 w_add, u32 w_next, u32 w_mask)
+{
+	u32 intr = sceKernelCpuSuspendIntr();
+
+	*usbbus_add = w_add;
+	*usbbus_next = w_next;
+	*usbbus_mask = w_mask;
 	sceKernelDcacheWritebackInvalidateAll();
 	sceKernelIcacheInvalidateAll();
 	sceKernelCpuResumeIntr(intr);
-	{
-		static u32 last;
-		u32 now = ((u32)add << 1 | (u32)(use_mask != 0)) + 1;
+}
 
-		if (now != last) {
-			last = now;
-			LOG("usb: frame target now %08X %08X\n", (unsigned)*usbbus_add, (unsigned)*usbbus_mask);
+int usbbus_target_patch(int add, int use_mask)
+{
+	if (usbbus_find() < 0)
+		return -1;
+	usbbus_write(0x27060000u | ((u32)add & 0xFFFFu), USBBUS_NEXT_ORIG,
+		     use_mask ? USBBUS_MASK_ORIG : USBBUS_MASK_NONE);
+	return 0;
+}
+
+/*
+ * Phase-locked frame target.
+ *
+ * The controller sends an isochronous packet only if the frame number in the
+ * packet's DMA descriptor equals the frame counter when the host's IN token
+ * arrives (the counter is in microframes; the host polls once per 8 of them,
+ * in microframe phi of its frame). The three instructions are rewritten so the
+ * bus driver computes
+ *
+ *	target = ((FN + (8 - phi)) & ~7) | phi
+ *
+ * which is always the next microframe in which the host polls, whenever in the
+ * preceding millisecond the request is armed (it is armed from the SOF
+ * interrupt after sceUsbbdReqSend). One request per millisecond is enough.
+ *	addiu a2, t8, 8 - phi
+ *	ori   t4, a2, 7
+ *	xori  a0, t4, 7 ^ phi
+ */
+int usbbus_phase_lock(int phi)
+{
+	if (phi < 0 || phi > 7 || usbbus_find() < 0)
+		return -1;
+	usbbus_write(0x27060000u | (u32)(8 - phi), USBBUS_ORI_T4_A2_7,
+		     USBBUS_XORI_A0_T4(7 ^ phi));
+	return 0;
+}
+
+/*
+ * Which microframe (0..7) does the host poll the IN endpoint ep in?
+ *
+ * The controller sets bit 6 (IN token received) of the endpoint's status
+ * register when the host's token arrives, and the frame counter is in the
+ * device status register. Both are read with interrupts off for at most about a
+ * millisecond at a time, so the bus driver's own handler cannot clear the bit
+ * first. Returns -1 unless one phase accounts for nearly every sample.
+ */
+#define UDC_REG(off)		(*(volatile u32 *)(0xBD800000u + (off)))
+#define UDC_EPSTS(ep)		UDC_REG(0x04u + (u32)(ep) * 0x20u)
+#define UDC_DEVSTS		UDC_REG(0x408u)
+#define UDC_EPSTS_IN		0x40u
+#define UDC_EPSTS_KEEP		0xF93Fu		/* bits the driver does not write back */
+
+int usbbus_frame_phase(void)
+{
+	return (int)((UDC_DEVSTS >> 18) & 7u);
+}
+
+int usbbus_measure_phase(int ep)
+{
+	unsigned int hist[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+	unsigned int total = 0, best = 0, i, tries, misses = 0;
+	int best_phi = 0;
+
+	for (tries = 0; tries < 160 && total < 48 && misses < 12; tries++) {
+		u32 intr = sceKernelCpuSuspendIntr();
+		u32 t0 = sceKernelGetSystemTimeLow();
+		u32 st = UDC_EPSTS(ep);
+		int got = 0;
+
+		/* start from a cleared bit so a sample is a token seen inside this window */
+		UDC_EPSTS(ep) = (st & UDC_EPSTS_KEEP) | UDC_EPSTS_IN;
+		while (sceKernelGetSystemTimeLow() - t0 < 1400u) {
+			st = UDC_EPSTS(ep);
+			if (st & UDC_EPSTS_IN) {
+				u32 fn = UDC_DEVSTS;
+
+				UDC_EPSTS(ep) = (st & UDC_EPSTS_KEEP) | UDC_EPSTS_IN;
+				hist[(fn >> 18) & 7u]++;
+				total++;
+				got = 1;
+				break;
+			}
+		}
+		sceKernelCpuResumeIntr(intr);
+		if (!got)
+			misses++;
+		sceKernelDelayThread(got ? 1700 : 500);
+	}
+	for (i = 0; i < 8; i++) {
+		if (hist[i] > best) {
+			best = hist[i];
+			best_phi = (int)i;
 		}
 	}
-	return 0;
+	LOG("usb: host poll phase samples %u: %u %u %u %u %u %u %u %u\n", total,
+	    hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+	if (total < 24 || best * 100u < total * 75u)
+		return -1;
+	return best_phi;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -841,7 +964,7 @@ int audio_pull(unsigned char *dst)
 		mix_drain += (u32)err;
 		if (ring != NULL)
 			memset(ring, 0, AUDIO_RING_BYTES);
-		stats.pull_resyncs++;
+		STAT_INC(pull_resyncs);
 		err = 0;
 	}
 	frames = err;
@@ -860,6 +983,7 @@ int audio_pull(unsigned char *dst)
 			unsigned int idx = ((rpos + (u32)i) & AUDIO_RING_MASK) * 2;
 			int l = ring[idx];
 			int r = ring[idx + 1];
+#if UVC_DEBUG
 			unsigned int al = (unsigned int)(l < 0 ? -l : l);
 			unsigned int ar = (unsigned int)(r < 0 ? -r : r);
 
@@ -867,6 +991,7 @@ int audio_pull(unsigned char *dst)
 				peak_out_acc = al;
 			if (ar > peak_out_acc)
 				peak_out_acc = ar;
+#endif
 			out[i * 2] = (short)l;
 			out[i * 2 + 1] = (short)r;
 			ring[idx] = 0;
@@ -888,6 +1013,7 @@ int audio_pull(unsigned char *dst)
 	return frames;
 }
 
+#if UVC_DEBUG
 void audio_get_stats(struct audio_stats *out)
 {
 	*out = stats;
@@ -953,3 +1079,4 @@ const char *audio_hook_name(int hook)
 		return "?";
 	return hooks[hook].name;
 }
+#endif /* UVC_DEBUG */
