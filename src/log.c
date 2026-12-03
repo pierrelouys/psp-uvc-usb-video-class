@@ -324,6 +324,25 @@ void log_printf(const char *fmt, ...)
 	ring_push(line, n);
 }
 
+void log_trace(const char *fmt, ...)
+{
+	char line[LOG_LINE_MAX];
+	va_list ap;
+	int n;
+
+	if (log_path[0] == '\0')
+		return;
+	n = log_snprintf(line, sizeof(line), "[%10u] T ", (unsigned int)sceKernelGetSystemTimeLow());
+	va_start(ap, fmt);
+	n += log_vsnprintf(line + n, sizeof(line) - n, fmt, ap);
+	va_end(ap);
+	if (n >= (int)sizeof(line)) {
+		n = sizeof(line) - 1;
+		line[n - 1] = '\n';
+	}
+	log_file_append(line, n);
+}
+
 /* Write everything queued so far to the file, now, on the calling thread. */
 void log_flush(void)
 {

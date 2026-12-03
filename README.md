@@ -71,6 +71,22 @@ an audio input ("line in") in OBS, mpv, ffmpeg, etc. No driver is needed.
   synchronised by the plugin. Expect the audio to be a few tens of ms ahead of
   the picture; most capture software has an audio delay setting.
 
+## Colour conversion on the VME (experimental)
+
+RGB565 frames are converted to YUY2 by the Media Engine's Virtual Mobile Engine instead of the main
+CPU, so a busy game no longer competes with the conversion (and the USB interrupt load it caused
+for the audio timer). `src/vme.vmeg.c` holds the VME kernel and the ME loop; `vme2/` is the vmegc
+compiler and the ME/VME support sources of Th6uD1nk's vme2-next-level and mcidclan's me-core-mapper (MIT),
+with the user-mode PRX bridge replaced by a kernel-mode init.
+
+* The ME writes straight into the USB chunk slots; the CPU only posts the framebuffer address,
+  sleeps until the ME is done, and submits the chunks.
+* Chroma is taken per pixel (U on even pixels, V on odd ones), not averaged.
+* Other pixel formats, and any ME failure or timeout (60 ms), use the CPU converter; the log says so.
+* Games that use the ME themselves (audio codecs), and suspend/resume (the ME is reset), will
+  take the plugin to the CPU converter.
+* Needs python3 at build time. `make UVC_VME=0` builds without it. Not run on hardware.
+
 ## Download and installation
 
 **Download**:

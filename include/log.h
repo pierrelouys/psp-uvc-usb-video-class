@@ -26,10 +26,14 @@ int log_init(const char *module_path);
 void log_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Write everything queued so far to the file immediately. */
 void log_flush(void);
+/* Appends one line to the log file right now (open, write, close): no ring, no writer thread,
+ * so the line is on the Memory Stick before the next statement runs. For tracing a hang. */
+void log_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Flush everything queued so far and stop the writer thread. */
 void log_shutdown(void);
 
 #define LOG(...) log_printf(__VA_ARGS__)
+#define LOGNOW(...) log_trace(__VA_ARGS__)
 
 #else /* !UVC_DEBUG */
 
@@ -38,6 +42,7 @@ static inline void log_flush(void) { }
 static inline void log_shutdown(void) { }
 
 #define LOG(...) ((void)0)
+#define LOGNOW(...) ((void)0)
 
 #endif /* UVC_DEBUG */
 

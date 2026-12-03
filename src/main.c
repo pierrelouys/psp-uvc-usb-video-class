@@ -101,6 +101,27 @@ static volatile int frame_req_transmitted;
  * game mode, and if it is placed in the game's own (user) memory it is freed
  * under the USB driver when the game exits.
  */
+/*
+ * UVC_VME=1 (default): RGB565 frames are converted to YUY2 by the Media Engine's VME instead
+ * of the main CPU (src/vme.vmeg.c). If the ME ever fails to answer, the CPU converter takes
+ * over for good. UVC_VME=0 builds without it. Untested on hardware.
+ */
+#ifndef UVC_VME
+#define UVC_VME			1
+#endif
+#if UVC_VME
+#include "vme.h"
+#define UVC_ERR_VME		((int)0x80000005)
+#define VME_TIMEOUT_US		400000u
+static unsigned char *vme_slots;
+static SceUID vme_slots_blk = -1;
+#define VME_STAGE_MAX		(542 * 272 * 4)
+static unsigned char *vme_stage;
+static SceUID vme_stage_blk = -1;
+extern int sceDmacMemcpy(void *dst, const void *src, unsigned int n);
+static int vme_ok;
+#endif
+
 #define UVC_FRAME_W		480
 #define UVC_FRAME_H		272
 #define UVC_CHUNK_ROWS		16
@@ -177,6 +198,100 @@ static void tx_buf_free(void)
 	for (n = 0; n < TX_BUF_COUNT; n++)
 		tx_buf[n] = NULL;
 }
+
+#if UVC_VME
+/* UVC_FRAME_CHUNKS slots of TX_BUF_STRIDE bytes, filled by the ME and sent as they are. */
+static int vme_slots_alloc(void)
+{
+	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
+	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	unsigned int i;
+	unsigned int size = UVC_FRAME_CHUNKS * TX_BUF_STRIDE + 64;
+
+	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
+		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_vme", types[i], size, NULL);
+		unsigned char *base;
+
+		if (blk < 0) {
+			LOG("vme slots alloc (%u bytes) failed: 0x%08X\n", size, blk);
+			continue;
+		}
+		vme_slots_blk = blk;
+		base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+		memset(base, 0, UVC_FRAME_CHUNKS * TX_BUF_STRIDE);
+		sceKernelDcacheWritebackInvalidateRange(base, UVC_FRAME_CHUNKS * TX_BUF_STRIDE);
+		vme_slots = base;
+		LOG("vme slots: %d x %u bytes at %p\n", UVC_FRAME_CHUNKS, (unsigned int)TX_BUF_STRIDE, base);
+		return 0;
+	}
+	return -1;
+}
+
+static void vme_slots_free(void)
+{
+	if (vme_slots_blk >= 0)
+		sceKernelFreePartitionMemory(vme_slots_blk);
+	vme_slots_blk = -1;
+	vme_slots = NULL;
+}
+
+static int vme_stage_alloc(void)
+{
+	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
+	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	unsigned int i;
+	unsigned int size = VME_STAGE_MAX + 64;
+
+	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
+		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_stage", types[i], size, NULL);
+
+		if (blk < 0) {
+			LOG("vme stage alloc (%u bytes) failed: 0x%08X\n", size, blk);
+			continue;
+		}
+		vme_stage_blk = blk;
+		vme_stage = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+		LOG("vme stage: %u bytes at %p\n", (unsigned int)VME_STAGE_MAX, vme_stage);
+		return 0;
+	}
+	return -1;
+}
+
+static void vme_stage_free(void)
+{
+	if (vme_stage_blk >= 0)
+		sceKernelFreePartitionMemory(vme_stage_blk);
+	vme_stage_blk = -1;
+	vme_stage = NULL;
+}
+
+static int vme_stage_copy(const void *fb, int stride_px, int fmt)
+{
+	static int logged;
+	unsigned int row_bytes = (unsigned int)stride_px * (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
+	unsigned int chunk_bytes = row_bytes * UVC_CHUNK_ROWS;
+	unsigned int total = row_bytes * UVC_FRAME_H;
+	unsigned int off;
+	u32 sphys = (u32)(uintptr_t)fb & 0x1fffffffu;
+	u32 dphys = (u32)(uintptr_t)vme_stage & 0x1fffffffu;
+
+	if (!vme_stage || total > VME_STAGE_MAX)
+		return -1;
+	for (off = 0; off < total; off += chunk_bytes) {
+		int ret = sceDmacMemcpy((void *)(0xA0000000u | (dphys + off)),
+					(const void *)(0xA0000000u | (sphys + off)), chunk_bytes);
+
+		if (ret < 0) {
+			if (!logged) {
+				LOG("vme: sceDmacMemcpy failed: 0x%08X (fb %p, off %u)\n", ret, fb, off);
+				logged = 1;
+			}
+			return ret;
+		}
+	}
+	return 0;
+}
+#endif
 
 static int usb_ep0_req_send(const void *data, unsigned int size)
 {
@@ -1943,12 +2058,146 @@ static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, in
 #endif
 #define UVC_VBLANK_DIV		((UVC_MAX_FPS) >= 60 ? 1 : 60 / (UVC_MAX_FPS))
 
+#define UVC_FRAME_PERIOD_US	(UVC_VBLANK_DIV * 16667u)
+
+#if UVC_DEBUG
+/* Host-side time buckets, microseconds summed over the frames of one stats period. */
+static struct {
+	unsigned int frame, display, copy, hdr, wait_tiles, wait_sent, quiet, reqsend, tail_sent, finish, vblank;
+} hprof;
+#define PF_T(v)		unsigned int v = sceKernelGetSystemTimeLow()
+#define PF_ADD(f, v)	(hprof.f += sceKernelGetSystemTimeLow() - (v))
+#else
+#define PF_T(v)		(void)0
+#define PF_ADD(f, v)	(void)0
+#endif
+
 struct stream_stats {
 	unsigned int frames;
 	unsigned int errors;
 	unsigned int csc_us_total;
 	unsigned int send_us_total;
 };
+
+static void note_convert_path(int vme)
+{
+	static int last = -1;
+
+	if (vme != last) {
+		LOG("convert path now: %s\n", vme ? "VME (Media Engine)" : "CPU");
+		last = vme;
+	}
+}
+
+#if UVC_DEBUG
+#define hprof_copy_add(us)	(hprof.copy += (us))
+#else
+#define hprof_copy_add(us)	((void)(us))
+#endif
+
+#if UVC_VME
+static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, int fbfmt,
+					   unsigned int *csc_us, unsigned int *send_us)
+{
+	static struct UsbbdDeviceRequest req[2];
+	int in_flight = 0;
+	int chunk;
+	int ret;
+	unsigned int t0 = sceKernelGetSystemTimeLow();
+	unsigned int t1 = t0;
+	PF_T(pf_h);
+
+	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
+		volatile u32 *h = (volatile u32 *)(0xA0000000u |
+			((uintptr_t)(vme_slots + (size_t)chunk * TX_BUF_STRIDE) & 0x1fffffffu));
+		u32 flags = UVC_STREAM_EOH;
+
+		if (fid)
+			flags |= UVC_STREAM_FID;
+		if (chunk == UVC_FRAME_CHUNKS - 1)
+			flags |= UVC_STREAM_EOF;
+		h[0] = UVC_PAYLOAD_HEADER_SIZE | (flags << 8);
+		h[1] = 0;
+		h[2] = 0;
+	}
+
+	uvc_vme_start(fbaddr, fbstride, fbfmt, vme_slots, TX_BUF_STRIDE);
+	PF_ADD(hdr, pf_h);
+
+	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
+		struct UsbbdDeviceRequest *r = &req[chunk & 1];
+		PF_T(pf_w);
+
+		if (uvc_vme_wait_tiles((unsigned int)(chunk + 1) * (UVC_CHUNK_ROWS / 2), VME_TIMEOUT_US) < 0) {
+			if (in_flight)
+				uvc_wait_chunk_sent();
+			return UVC_ERR_VME;
+		}
+		PF_ADD(wait_tiles, pf_w);
+		if (chunk == UVC_FRAME_CHUNKS - 1) {
+			t1 = sceKernelGetSystemTimeLow();
+			*csc_us += t1 - t0;
+		}
+		if (!run) {
+			if (in_flight)
+				uvc_wait_chunk_sent();
+			return UVC_ERR_STOPPED;
+		}
+		if (in_flight) {
+			PF_T(pf_s);
+
+			ret = uvc_wait_chunk_sent();
+			PF_ADD(wait_sent, pf_s);
+			in_flight = 0;
+			if (ret != 0)
+				return ret < 0 ? ret : 0;
+		}
+		*r = (struct UsbbdDeviceRequest){
+			.endpoint = &endpoints[1],
+			.data = vme_slots + (size_t)chunk * TX_BUF_STRIDE,
+			.size = UVC_CHUNK_SIZE,
+			.isControlRequest = 0,
+			.onComplete = uvc_frame_send_req_on_complete,
+			.transmitted = 0,
+			.returnCode = 0,
+			.next = NULL,
+			.unused = NULL,
+			.physicalAddress = NULL
+		};
+		{
+			PF_T(pf_q);
+
+			video_wait_audio_quiet();
+			PF_ADD(quiet, pf_q);
+		}
+		{
+			PF_T(pf_r);
+
+			ret = sceUsbbdReqSend(r);
+			PF_ADD(reqsend, pf_r);
+		}
+		if (ret < 0)
+			return ret;
+		in_flight = 1;
+	}
+	{
+		PF_T(pf_f);
+
+		ret = uvc_wait_chunk_sent();
+		PF_ADD(tail_sent, pf_f);
+	}
+	*send_us += sceKernelGetSystemTimeLow() - t1;
+	{
+		PF_T(pf_e);
+		int fr = uvc_vme_finish(VME_TIMEOUT_US);
+
+		PF_ADD(finish, pf_e);
+		if (fr < 0)
+			return UVC_ERR_VME;
+	}
+	return ret < 0 ? ret : 0;
+}
+#endif
 
 static int send_frame(struct stream_stats *stats)
 {
@@ -1963,8 +2212,11 @@ static int send_frame(struct stream_stats *stats)
 	int fbstride = 0;
 	int fbpixelformat = 0;
 	unsigned int csc_us = 0, send_us = 0;
+	PF_T(pf_frame);
+	PF_T(pf_disp);
 
 	ret = get_display_params_lcdc(&fbaddr, &fbpixelformat, &fbwidth, &fbstride);
+	PF_ADD(display, pf_disp);
 	if (ret < 0)
 		return ret;
 
@@ -1982,6 +2234,44 @@ static int send_frame(struct stream_stats *stats)
 
 	switch (uvc_probe_control_setting.bFormatIndex) {
 	case FORMAT_INDEX_UNCOMPRESSED_YUY2:
+#if UVC_VME
+		if (vme_ok) {
+			u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
+			int vram = phys >= 0x04000000u && phys < 0x04200000u;
+			int fmt_ok = fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_565 ||
+				     fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_5551 ||
+				     (fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 &&
+				      fbstride == 512);
+			const void *vsrc = fbaddr;
+
+			unsigned int copy_us = 0;
+
+			if (fmt_ok && vram) {
+				unsigned int tc = sceKernelGetSystemTimeLow();
+
+				if (vme_stage_copy(fbaddr, fbstride, fbpixelformat) == 0)
+					vsrc = vme_stage;
+				else
+					fmt_ok = 0;
+				copy_us = sceKernelGetSystemTimeLow() - tc;
+				hprof_copy_add(copy_us);
+			} else if (phys < 0x08000000u) {
+				fmt_ok = 0;
+			}
+			if (fmt_ok) {
+				ret = convert_and_send_frame_yuy2_vme(fid, (void *)vsrc, fbstride, fbpixelformat,
+								      &csc_us, &send_us);
+				if (ret != UVC_ERR_VME) {
+					csc_us += copy_us;
+					note_convert_path(1);
+					break;
+				}
+				vme_ok = 0;
+				LOG("VME conversion failed, converting on the CPU from now on\n");
+			}
+		}
+#endif
+		note_convert_path(0);
 		ret = convert_and_send_frame_yuy2(fid, fbaddr, fbstride, fbpixelformat,
 						  &csc_us, &send_us);
 		break;
@@ -1996,6 +2286,7 @@ static int send_frame(struct stream_stats *stats)
 
 #if UVC_DEBUG
 	stats->frames++;
+	PF_ADD(frame, pf_frame);
 	stats->csc_us_total += csc_us;
 	stats->send_us_total += send_us;
 #else
@@ -2055,6 +2346,14 @@ static void uvc_teardown(struct uvc_state *st)
 		ret = sceUsbbdUnregister(&usb_driver);
 		LOG("sceUsbbdUnregister: 0x%08X\n", ret);
 	}
+#if UVC_VME
+	if (vme_slots) {
+		uvc_vme_shutdown();
+		vme_ok = 0;
+		vme_slots_free();
+		vme_stage_free();
+	}
+#endif
 	if (st->tx_buf_allocated)
 		tx_buf_free();
 	if (st->evflag_created) {
@@ -2132,6 +2431,7 @@ static int uvc_run(struct uvc_state *st)
 	struct stream_stats stats = {0};
 #if UVC_DEBUG
 	unsigned int stats_t0;
+	unsigned int last_frame_t0 = 0;
 #endif
 	unsigned int vblank_count = 0;
 	int last_usb_state = -1;
@@ -2142,18 +2442,35 @@ static int uvc_run(struct uvc_state *st)
 	unsigned int suppressed_frame_errs = 0;
 	int ret;
 
+	LOGNOW("uvc_run: entered\n");
 	ret = uvc_frame_req_init();
 	if (ret < 0) {
 		LOG("Error creating frame event flag: 0x%08X\n", ret);
 		return ret;
 	}
 	st->evflag_created = 1;
+	LOGNOW("uvc_run: event flag created\n");
 
 	log_user_memory();
+	LOGNOW("uvc_run: memory logged, allocating tx buffers\n");
 	ret = tx_buf_alloc();
 	if (ret < 0)
 		return ret;
 	st->tx_buf_allocated = 1;
+	LOGNOW("uvc_run: tx buffers allocated\n");
+#if UVC_VME
+	if (vme_slots_alloc() == 0) {
+		int vret;
+
+		vme_stage_alloc();
+
+		LOGNOW("uvc_run: vme slots at %p, starting the ME\n", vme_slots);
+		vret = uvc_vme_init();
+
+		vme_ok = (vret == 0);
+		LOGNOW("vme init: %d\n", vret);
+	}
+#endif
 
 #if UVC_AUDIO
 	log_flush();	/* everything so far on disk before the audio setup */
@@ -2222,8 +2539,21 @@ static int uvc_run(struct uvc_state *st)
 
 	while (run) {
 		int usb_state;
+		int skip_vblank = 0;
+		PF_T(pf_v);
 
-		sceDisplayWaitVblankStart();
+#if UVC_VBLANK_DIV > 1
+		/* A frame that already took a full frame period is sent at once: waiting for two more
+		 * vblanks after it only added idle time (about 25 to 45 ms per frame at 7 fps). */
+		if (stream && last_frame_t0 &&
+		    (unsigned int)(sceKernelGetSystemTimeLow() - last_frame_t0) >= UVC_FRAME_PERIOD_US) {
+			skip_vblank = 1;
+			vblank_count = UVC_VBLANK_DIV - 1;
+		}
+#endif
+		if (!skip_vblank)
+			sceDisplayWaitVblankStart();
+		PF_ADD(vblank, pf_v);
 		if (!run)
 			break;
 
@@ -2267,6 +2597,7 @@ static int uvc_run(struct uvc_state *st)
 #if UVC_VBLANK_DIV > 1
 			vblank_count = 0;
 #endif
+			last_frame_t0 = sceKernelGetSystemTimeLow() | 1u;
 			ret = send_frame(&stats);
 			if (ret < 0) {
 #if UVC_DEBUG
@@ -2293,6 +2624,26 @@ static int uvc_run(struct uvc_state *st)
 				LOG("Stream: %u frames, %u errors, avg CSC %uus, avg USB send %uus\n",
 				    stats.frames, stats.errors, stats.csc_us_total / n,
 				    stats.send_us_total / n);
+				{
+					unsigned int wall = (unsigned int)(sceKernelGetSystemTimeLow() - stats_t0);
+					unsigned int iv = wall / n;
+					unsigned int fr = hprof.frame / n, vb = hprof.vblank / n;
+
+					LOG("Host/frame us: interval %u | send_frame %u | vblank wait %u | loop other %u\n"
+					    "  inside send_frame: display %u | VRAM copy %u | hdr+ME start %u | wait ME tiles %u | "
+					    "wait USB sent %u | audio gate %u | ReqSend %u | final USB wait %u | ME finish %u | other %u\n",
+					    iv, fr, vb, iv > fr + vb ? iv - fr - vb : 0,
+					    hprof.display / n, hprof.copy / n, hprof.hdr / n, hprof.wait_tiles / n,
+					    hprof.wait_sent / n, hprof.quiet / n, hprof.reqsend / n, hprof.tail_sent / n,
+					    hprof.finish / n,
+					    fr > (hprof.display + hprof.copy + hprof.hdr + hprof.wait_tiles + hprof.wait_sent +
+						  hprof.quiet + hprof.reqsend + hprof.tail_sent + hprof.finish) / n ?
+						fr - (hprof.display + hprof.copy + hprof.hdr + hprof.wait_tiles + hprof.wait_sent +
+						      hprof.quiet + hprof.reqsend + hprof.tail_sent + hprof.finish) / n : 0);
+				}
+#if UVC_VME
+				uvc_vme_log_prof();
+#endif
 			}
 #if UVC_AUDIO
 			{
@@ -2355,6 +2706,7 @@ static int uvc_run(struct uvc_state *st)
 			}
 #endif
 			memset(&stats, 0, sizeof(stats));
+			memset(&hprof, 0, sizeof(hprof));
 			stats_t0 = sceKernelGetSystemTimeLow();
 		}
 #endif /* UVC_DEBUG */
@@ -2378,6 +2730,7 @@ int main(int argc, char *argv[])
 	log_init(argc > 0 ? argv[0] : NULL);
 
 	LOG("UVC. USB Video Class. argc %d, argv[0] = %s\n", argc, argc > 0 ? argv[0] : "(none)");
+	LOGNOW("main: started, calling uvc_run\n");
 
 	ret = uvc_run(st);
 	if (ret < 0)
