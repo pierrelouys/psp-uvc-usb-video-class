@@ -13,6 +13,8 @@ void uvc_vme_shutdown(void);
  * are in the slots. finish: returns once the ME is done with the frame. The last two return negative
  * on timeout.
  */
+int uvc_vme_arm(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride);
+void uvc_vme_advance(void);
 int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride, int gated);
 /* gated=1: the frame is being copied to RAM chunk by chunk; the ME waits for uvc_vme_set_copied(n)
  * (n = chunks of 16 rows in place) before it converts the tiles of each chunk. */

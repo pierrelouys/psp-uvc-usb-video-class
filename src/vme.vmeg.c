@@ -232,6 +232,57 @@ static inline void pix8888_load(u32 phys, u32 spadOffset)
   meCoreDMACPrimWaitTransferFinish();
 }
 
+
+/* UVC_ME_EDRAM=1 (default): the DMAC reads main RAM at ~186 ns per element (the same for 16- and 32-bit
+ * elements), 25 ms per frame, while its writes cost ~14 ns per word. The docs (reload README memory map,
+ * vmeg arrays.md, transfers via 0x40000000) say the ME's local eDRAM at 0x40000000+offset is a normal DMAC
+ * source. So the ME core first copies the tile it is about to convert from RAM into eDRAM with cached
+ * line-fill bursts (hit-writeback-invalidate of the source lines first, the host rewrote them through
+ * the uncached alias), and the DMAC reads the tile from eDRAM. The copy region is at 64 KB in the
+ * eDRAM, clear of the reset handler at 0 and of the local stack at the top.
+ * UVC_ME_EDRAM=0 restores the direct RAM reads. Sources below 0x08000000 (VRAM) or not word aligned
+ * keep the direct path. */
+#ifndef UVC_ME_EDRAM
+#define UVC_ME_EDRAM	1
+#endif
+#define ED_PHYS		0x00010000u
+#define ED_UNC		((volatile u32 *)(0x40000000u | ED_PHYS))
+#define ED_TILE_WORDS	992u	/* 8888: 512 + 480 words; 565: 2 rows at +0 and +256 words */
+
+static inline int ed_copy_ok(u32 phys)
+{
+#if UVC_ME_EDRAM
+  return phys >= 0x08000000u && !(phys & 3u);
+#else
+  (void)phys;
+  return 0;
+#endif
+}
+
+/* Copy n words from RAM (phys) to eDRAM word offset off. */
+static inline void ed_copy(u32 phys, u32 off, u32 n)
+{
+  u32 a = 0x80000000u | (phys & 0x1fffffffu);
+  u32 end = a + n * 4u;
+  const volatile u32 *s;
+  volatile u32 *d = ED_UNC + off;
+  u32 i, l;
+
+  for (l = a & ~63u; l < end; l += 64u)
+    asm volatile("cache 0x1b, 0(%0)" :: "r"(l) : "memory");
+  asm volatile("sync" ::: "memory");
+  s = (const volatile u32 *)a;
+  for (i = 0; i + 8 <= n; i += 8) {
+    u32 w0 = s[i], w1 = s[i + 1], w2 = s[i + 2], w3 = s[i + 3];
+    u32 w4 = s[i + 4], w5 = s[i + 5], w6 = s[i + 6], w7 = s[i + 7];
+    d[i] = w0; d[i + 1] = w1; d[i + 2] = w2; d[i + 3] = w3;
+    d[i + 4] = w4; d[i + 5] = w5; d[i + 6] = w6; d[i + 7] = w7;
+  }
+  for (; i < n; i++)
+    d[i] = s[i];
+  asm volatile("sync" ::: "memory");
+}
+
 /* UVC_VME_MASK_ONCE=1 (default): the constant parity mask is DMA'd into top1 once per frame
  * instead of once per tile (the log showed 13 ms/frame spent re-loading the same words). The
  * kernels only read top1 and write their result to the base buffers, and
@@ -239,6 +290,15 @@ static inline void pix8888_load(u32 phys, u32 spadOffset)
  * UVC_VME_MASK_ONCE=0 restores the per-tile upload if the picture turns out wrong. */
 #ifndef UVC_VME_MASK_ONCE
 #define UVC_VME_MASK_ONCE	1
+#endif
+
+/* UVC_ME_QUIET=1 (default): switch off the hardware block at 0xBCC00000 that, by default, keeps working
+ * in the background on the local eDRAM. The reload README (section "The 0xBCC00000 Registers") gives
+ * these three writes and says they stop it and seem to improve the performance of code running on the
+ * Media Engine. The ME DMA reads of the frame (about 186 ns per element, 25 ms per frame) are the cost
+ * this is aimed at. UVC_ME_QUIET=0 leaves the hardware as it was. */
+#ifndef UVC_ME_QUIET
+#define UVC_ME_QUIET	1
 #endif
 
 /* Profile slots (ME CP0 Count ticks, summed over the 136 tiles of a frame) */
@@ -278,6 +338,12 @@ void meLibOnProcess(void)
   }
   meCoreDcacheWritebackInvalidateAll();
   UVC_ME_STAGE(4);
+#if UVC_ME_QUIET
+  *(volatile u32 *)0xBCC00000u = 0xffffffffu;
+  *(volatile u32 *)0xBCC00030u = 1;
+  *(volatile u32 *)0xBCC00040u = 1;
+  asm volatile("sync" ::: "memory");
+#endif
   mb[MB_ALIVE] = 1;
   asm volatile("sync" ::: "memory");
 
@@ -391,7 +457,12 @@ void meLibOnProcess(void)
 #endif
         cb = me_count();
         UVC_ME_STAGE(0x15);
-        pix8888_load(src0, VME_TOP_BUFF0_WOFF);
+        if (ed_copy_ok(PHYS(src0))) {
+          ed_copy(PHYS(src0), 0, ED_TILE_WORDS);
+          pix8888_load(ED_PHYS, VME_TOP_BUFF0_WOFF);
+        } else {
+          pix8888_load(src0, VME_TOP_BUFF0_WOFF);
+        }
         c3 = me_count();
         a_mask += cb - ca;
         a_pix += c3 - cb;
@@ -410,9 +481,17 @@ void meLibOnProcess(void)
       } else {
         ca = me_count();
         UVC_ME_STAGE(0x15);
-        vmeLibMemTo16(src0, VME_TOP_BUFF0_WOFF, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
-        vmeLibMemTo16(src0 + stride_bytes, VME_TOP_BUFF0_WOFF + VME_W, VME_W,
-                      VME_DMAC_TRANSFERT_WAIT_FINISH);
+        if (ed_copy_ok(PHYS(src0)) && ed_copy_ok(PHYS(src0 + stride_bytes))) {
+          ed_copy(PHYS(src0), 0, VME_W / 2);
+          ed_copy(PHYS(src0 + stride_bytes), 256, VME_W / 2);
+          vmeLibMemTo16(ED_PHYS, VME_TOP_BUFF0_WOFF, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
+          vmeLibMemTo16(ED_PHYS + 1024u, VME_TOP_BUFF0_WOFF + VME_W, VME_W,
+                        VME_DMAC_TRANSFERT_WAIT_FINISH);
+        } else {
+          vmeLibMemTo16(src0, VME_TOP_BUFF0_WOFF, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
+          vmeLibMemTo16(src0 + stride_bytes, VME_TOP_BUFF0_WOFF + VME_W, VME_W,
+                        VME_DMAC_TRANSFERT_WAIT_FINISH);
+        }
         cb = me_count();
 #if !UVC_VME_MASK_ONCE
         UVC_ME_STAGE(0x14);
@@ -441,7 +520,7 @@ void meLibOnProcess(void)
         }
       }
 
-      mb[MB_TILES] = (u32)tile + 1;
+      mb[MB_TILES] = ((cmd & 0xffffffu) << 8) | ((u32)tile + 1);
       UVC_ME_STAGE(0x13);
       c7 = me_count();
       a_en += c1 - c0;
@@ -568,6 +647,10 @@ void uvc_vme_shutdown(void)
 
 static u32 seq;
 static unsigned int run_t0;
+static u32 nseq;
+static int armed;
+#define SEQ_DONE(s)	((int)(mb[MB_DONE] - (s)) >= 0 && mb[MB_DONE] != MB_PROBE)
+#define TILE_KEY(s, n)	((((s) & 0xffffffu) << 8) | (n))
 
 /* ME profile, summed over the frames since the last uvc_vme_log_prof() */
 static struct {
@@ -768,16 +851,51 @@ int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned 
   return 0;
 }
 
+/* Queue the next frame while the ME is still converting the current one (the ME read the parameters of
+ * the current frame when it started). MB_CMD is written last: the ME core starts the queued frame by
+ * itself the moment it finishes the current one, with no wait for this thread to be scheduled. The tile
+ * counter the ME writes carries the frame number, so the host needs no reset. Always ungated. */
+int uvc_vme_arm(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride)
+{
+  volatile u32 *mb = HUNC(me_mbox_mem);
+  u32 s = seq + 1;
+
+  if (s == 0 || s == MB_QUIT)
+    s = 1;
+  mb[MB_FB] = PHYS(fb);
+  mb[MB_STRIDE] = (u32)stride_px;
+  mb[MB_FMT] = (u32)fmt;
+  mb[MB_SLOTS] = PHYS(slots);
+  mb[MB_SSTRIDE] = slot_stride;
+  mb[MB_COPIED] = 0xffffu;
+  asm volatile("sync" ::: "memory");
+  mb[MB_CMD] = s;
+  asm volatile("sync" ::: "memory");
+  nseq = s;
+  armed = 1;
+  return 0;
+}
+
+/* The queued frame becomes the current one (host bookkeeping only). */
+void uvc_vme_advance(void)
+{
+  if (armed) {
+    seq = nseq;
+    armed = 0;
+    run_t0 = sceKernelGetSystemTimeLow();
+  }
+}
+
 int uvc_vme_wait_tiles(unsigned int tiles, unsigned int timeout_us)
 {
   volatile u32 *mb = HUNC(me_mbox_mem);
 
-  while (mb[MB_TILES] < tiles && mb[MB_DONE] != seq) {
+  while (mb[MB_TILES] < TILE_KEY(seq, tiles) && !SEQ_DONE(seq)) {
     if (sceKernelGetSystemTimeLow() - run_t0 > timeout_us) {
-      if (mb[MB_TILES] >= tiles || mb[MB_DONE] == seq)
+      if (mb[MB_TILES] >= TILE_KEY(seq, tiles) || SEQ_DONE(seq))
         break;
       LOG("vme: timeout after %u us, ME stage 0x%x, %u of %d tiles done, waiting for %u, frame %u\n",
-          sceKernelGetSystemTimeLow() - run_t0, (unsigned int)*HOST_STAGE_PTR, (unsigned int)mb[MB_TILES],
+          sceKernelGetSystemTimeLow() - run_t0, (unsigned int)*HOST_STAGE_PTR, (unsigned int)(mb[MB_TILES] & 0xffu),
           VME_TILES, tiles, (unsigned int)seq);
       return -2;
     }
@@ -791,20 +909,20 @@ int uvc_vme_is_done(void)
 {
   volatile u32 *mb = HUNC(me_mbox_mem);
 
-  return mb[MB_DONE] == seq;
+  return SEQ_DONE(seq);
 }
 
 int uvc_vme_finish(unsigned int timeout_us)
 {
   volatile u32 *mb = HUNC(me_mbox_mem);
 
-  while (mb[MB_DONE] != seq) {
+  while (!SEQ_DONE(seq)) {
     if (sceKernelGetSystemTimeLow() - run_t0 > timeout_us) {
-      if (mb[MB_DONE] == seq)
+      if (SEQ_DONE(seq))
         break;
       LOG("vme: timeout after %u us waiting for the end of frame %u, ME stage 0x%x, %u of %d tiles done\n",
           sceKernelGetSystemTimeLow() - run_t0, (unsigned int)seq, (unsigned int)*HOST_STAGE_PTR,
-          (unsigned int)mb[MB_TILES], VME_TILES);
+          (unsigned int)(mb[MB_TILES] & 0xffu), VME_TILES);
       return -2;
     }
     sceKernelDelayThread(50);

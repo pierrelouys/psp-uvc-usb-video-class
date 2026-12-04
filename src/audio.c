@@ -101,6 +101,8 @@ struct chan {
 	int valid;
 	int samples;			/* frames per buffer, 0 = unknown */
 	int mono;
+	int fmt_known;			/* the format came from ChReserve/ChangeChannelConfig */
+	u32 last_buf;			/* previous buffer address, to infer the format when it was not seen */
 };
 static struct chan chans[AUDIO_CHAN_COUNT];
 static int src_rate = AUDIO_RATE;
@@ -386,6 +388,27 @@ static void capture_hw(int ch, int lvol, int rvol, void *buf, int ret)
 		STAT_INC(unknown_len);
 		return;
 	}
+	/*
+	 * If the channel was reserved before the hooks went in, its format is unknown. Consecutive buffers of
+	 * one channel are never closer together than their length: a distance below frames * 4 bytes cannot be
+	 * stereo, it is mono (a 448-sample mono double buffer sits 896 bytes apart).
+	 */
+	if (!chans[ch].fmt_known) {
+		u32 b = (u32)(uintptr_t)buf;
+		u32 last = chans[ch].last_buf;
+
+		if (last && b != last) {
+			u32 d = b > last ? b - last : last - b;
+
+			if (d < (u32)frames * 4u) {
+				chans[ch].mono = 1;
+				chans[ch].fmt_known = 1;
+				LOG("audio: channel %d format not seen, buffers %u bytes apart for %d frames: mono\n", ch,
+				    (unsigned int)d, frames);
+			}
+		}
+		chans[ch].last_buf = b;
+	}
 	mix_in(buf, frames, chans[ch].mono, ch, lvol, rvol, AUDIO_RATE);
 }
 
@@ -416,6 +439,7 @@ static int my_ChReserve(int ch, int samples, int format)
 	if ((u32)ret < AUDIO_HW_CHANNELS) {
 		chans[ret].samples = samples;
 		chans[ret].mono = (format & 0x10) != 0;
+		chans[ret].fmt_known = 1;
 		chans[ret].valid = 0;
 	}
 	return ret;
@@ -440,6 +464,7 @@ static int my_ChangeChannelConfig(int ch, int format)
 
 	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS)
 		chans[ch].mono = (format & 0x10) != 0;
+		chans[ch].fmt_known = 1;
 	return ret;
 }
 

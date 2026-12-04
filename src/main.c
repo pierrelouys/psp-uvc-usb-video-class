@@ -275,6 +275,8 @@ static void vme_stage_free(void)
 	vme_stage = NULL;
 }
 
+#endif /* UVC_VME */
+
 #if UVC_DEBUG
 /* Host-side time buckets, microseconds summed over the frames of one stats period. */
 static struct {
@@ -286,6 +288,8 @@ static struct {
 #define PF_T(v)		(void)0
 #define PF_ADD(f, v)	(void)0
 #endif
+
+#if UVC_VME
 
 /* The VRAM -> RAM copy is done in 16-row chunks, interleaved with the ME conversion: the ME waits
  * (mailbox counter) for the chunk it needs, the copy stays ahead of it. */
@@ -2381,6 +2385,17 @@ static void vq_abort(int unused)
 	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
 }
 
+/* 1 when the bus driver has given back every request submitted from slot set `set`. */
+static int vq_set_idle(int set)
+{
+	int i;
+
+	for (i = set * UVC_FRAME_CHUNKS; i < (set + 1) * UVC_FRAME_CHUNKS; i++)
+		if (vq_sub[i] && !vq_done[i])
+			return 0;
+	return 1;
+}
+
 /* Waits for every request submitted from slot set `set`. 0 ok, 1 aborted, < 0 error. */
 static int vq_wait_set(int set)
 {
@@ -2416,7 +2431,7 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 					   unsigned int *csc_us, unsigned int *send_us)
 {
 	unsigned char *slots = vme_set_base(vpipe.set);
-	int me_done = 0, finished = 0;
+	int me_done = 0, finished = 0, kick_after = 0;
 	int nsub = 0;
 	int myset = vpipe.set;
 	int vb = myset * UVC_FRAME_CHUNKS;	/* first request index of this slot set */
@@ -2498,6 +2513,49 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 			vq_abort(nsub);
 			return UVC_ERR_STOPPED;
 		}
+#if UVC_PIPELINE
+		/* ME finished this frame: start it on the next one right away, into the other slot set. Done BEFORE
+		 * the wait for the USB window and the submit of this chunk: the ME sat idle for that wait (3 ms and
+		 * more per frame) although its next frame was ready to start. */
+		if (!me_done && uvc_vme_is_done())
+			me_done = 1;
+		/* Queue the next frame on the ME as soon as it is ready (prefetched, other slot set off the wire),
+		 * without waiting for this frame to finish: the ME chains into it by itself. The prefetch copy
+		 * of the frame after that goes into the buffer this frame's ME run is still reading, so it is only
+		 * kicked once the ME has finished this one. */
+		if (!finished && prefetch_ok && !vpipe.pending && !gated && (chunk >= 1 || me_done)) {
+			const void *nsrc = NULL;
+			int nfmt = 0, nstride = 0;
+			int nset = vpipe.set ^ 1;
+			unsigned char *nslots = vme_set_base(nset);
+
+			if (!vq_set_idle(nset) && chunk == UVC_FRAME_CHUNKS - 1) {
+				ret = vq_wait_set(nset);
+				if (ret != 0) {
+					vq_abort(nsub);
+					return ret < 0 ? ret : 0;
+				}
+			}
+			if (vq_set_idle(nset) && prefetch_try_take(&nsrc, &nfmt, &nstride)) {
+				volatile u32 *hh = (volatile u32 *)(0xA0000000u | ((uintptr_t)nslots & 0x1fffffffu));
+				u32 fl = UVC_STREAM_EOH | UVC_STREAM_EOF;
+
+				if (!fid)
+					fl |= UVC_STREAM_FID;
+				hh[0] = UVC_PAYLOAD_HEADER_SIZE | (fl << 8);
+				hh[1] = 0;
+				hh[2] = 0;
+				uvc_vme_arm(nsrc, nstride, nfmt, nslots, UVC_FRAME_STRIDE);
+				vpipe.set = nset;
+				vpipe.pending = 1;
+				kick_after = 1;
+			}
+		}
+		if (kick_after && me_done) {
+			prefetch_kick();
+			kick_after = 0;
+		}
+#endif
 		if (chunk >= UVC_VQ_WINDOW) {
 			PF_T(pf_s);
 
@@ -2540,40 +2598,6 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 		vq_sub[vb + chunk] = 1;
 		vq_tail[myset] = 1;
 		nsub++;
-#if UVC_PIPELINE
-		/* ME finished this frame: start it on the next one right away, into the other slot set */
-		if (!me_done && uvc_vme_is_done())
-			me_done = 1;
-		if (me_done && !finished && prefetch_ok && !vpipe.pending) {
-			const void *nsrc = NULL;
-			int nfmt = 0, nstride = 0;
-
-			if (prefetch_try_take(&nsrc, &nfmt, &nstride)) {
-				int nset = vpipe.set ^ 1;
-				unsigned char *nslots = vme_set_base(nset);
-
-				if (uvc_vme_finish(VME_TIMEOUT_US) < 0) {
-					vq_abort(nsub);
-					return UVC_ERR_VME;
-				}
-				finished = 1;
-				{
-					volatile u32 *hh = (volatile u32 *)(0xA0000000u | ((uintptr_t)nslots & 0x1fffffffu));
-					u32 fl = UVC_STREAM_EOH | UVC_STREAM_EOF;
-
-					if (!fid)
-						fl |= UVC_STREAM_FID;
-					hh[0] = UVC_PAYLOAD_HEADER_SIZE | (fl << 8);
-					hh[1] = 0;
-					hh[2] = 0;
-				}
-				uvc_vme_start(nsrc, nstride, nfmt, nslots, UVC_FRAME_STRIDE, 0);
-				prefetch_kick();
-				vpipe.set = nset;
-				vpipe.pending = 1;
-			}
-		}
-#endif
 	}
 	/*
 	 * If the ME was already started on the next frame (into the other slot set) the tail of this frame
@@ -2597,6 +2621,8 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 		if (fr < 0)
 			return UVC_ERR_VME;
 	}
+	if (kick_after)
+		prefetch_kick();
 	return ret < 0 ? ret : 0;
 }
 #endif
@@ -2640,6 +2666,7 @@ static int send_frame(struct stream_stats *stats)
 		if (vme_ok && vpipe.pending) {
 			/* the previous send_frame already started the ME on this frame */
 			vpipe.pending = 0;
+			uvc_vme_advance();
 			ret = convert_and_send_frame_yuy2_vme(fid, NULL, 0, 0, 0, 0, 1, 1, &csc_us, &send_us);
 			if (ret != UVC_ERR_VME) {
 				note_convert_path(1);
@@ -2862,9 +2889,9 @@ static void uvc_usb_degrade(struct uvc_state *st, int level)
 static int uvc_run(struct uvc_state *st)
 {
 	struct stream_stats stats = {0};
+	unsigned int last_frame_t0 = 0;	/* frame pacing, not debug-only */
 #if UVC_DEBUG
 	unsigned int stats_t0;
-	unsigned int last_frame_t0 = 0;
 #endif
 	unsigned int vblank_count = 0;
 	int last_usb_state = -1;
