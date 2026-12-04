@@ -30,6 +30,7 @@ INCDIR += vme2
 UVC_VME_COMPAT ?= fat
 src/vme.c: src/vme.vmeg.c vme2/vmegc.py Makefile
 	python3 vme2/vmegc.py $(if $(UVC_VME_COMPAT),--compat $(UVC_VME_COMPAT)) $< -o $@
+	sed -i -E 's/^([[:space:]]*)(vmeLib(Process|Finish)Async\(\);)[[:space:]]*$$/\1\2 UVC_KT_MARK();/' $@
 .PRECIOUS: src/vme.c
 endif
 # UVC_AUDIO=0 builds a video-only device (no audio interface, no hooks).
@@ -79,7 +80,7 @@ UVC_AUDIO_PHI ?= 2
 # Experiment: step the locked microframe through 0..7, 100 ms each, with tagged test packets.
 UVC_AUDIO_PHASESWEEP ?= 0
 # Frame rate cap, and the priorities of the video and audio threads (bigger = lower).
-UVC_MAX_FPS ?= 30
+UVC_MAX_FPS ?= 60
 UVC_VIDEO_PRIORITY ?= 0x40
 # Hold video USB submits back while the audio arming instant is close (see src/main.c).
 UVC_VIDEO_GUARD ?= 1
@@ -95,6 +96,15 @@ CFLAGS  += -DUVC_VME_SKIP_RESET=$(UVC_VME_SKIP_RESET)
 # Bisect switch: make UVC_VME_RESET_HALT=1 resets the ME but makes it halt at once (no handler runs); CPU converter is used.
 UVC_VME_RESET_HALT ?= 0
 CFLAGS  += -DUVC_VME_RESET_HALT=$(UVC_VME_RESET_HALT)
+# Parity mask uploaded once per frame (1) or once per tile (0)
+UVC_VME_MASK_ONCE ?= 1
+CFLAGS  += -DUVC_VME_MASK_ONCE=$(UVC_VME_MASK_ONCE)
+# Copy the next frame VRAM->RAM in a helper thread while the current one converts/sends
+UVC_PREFETCH ?= 1
+CFLAGS  += -DUVC_PREFETCH=$(UVC_PREFETCH)
+# Start the ME on the next frame as soon as it finishes the current one (needs UVC_PREFETCH=1)
+UVC_PIPELINE ?= 1
+CFLAGS  += -DUVC_PIPELINE=$(UVC_PIPELINE)
 ASFLAGS  = $(CFLAGS)
 LIBDIR   =
 LDFLAGS  =

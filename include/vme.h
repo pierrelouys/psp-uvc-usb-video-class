@@ -13,11 +13,20 @@ void uvc_vme_shutdown(void);
  * are in the slots. finish: returns once the ME is done with the frame. The last two return negative
  * on timeout.
  */
-int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride);
+int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride, int gated);
+/* gated=1: the frame is being copied to RAM chunk by chunk; the ME waits for uvc_vme_set_copied(n)
+ * (n = chunks of 16 rows in place) before it converts the tiles of each chunk. */
+void uvc_vme_set_copied(unsigned int chunks);
+/* Debug one-shot: logs whether the VME DMA can read VRAM directly. Negative = the ME hung. */
+int uvc_vme_probe(const void *vram);
 int uvc_vme_wait_tiles(unsigned int tiles, unsigned int timeout_us);
 int uvc_vme_finish(unsigned int timeout_us);
+int uvc_vme_is_done(void);
 unsigned int uvc_vme_last_us(void);
 /* Logs the per-frame ME time buckets accumulated since the last call (debug builds), then resets. */
 void uvc_vme_log_prof(void);
+/* Debug: after uvc_vme_start of an ungated frame, spins on the ME stage word, timestamps every change
+ * and logs the time per stage (no ME clock needed). Returns when the ME is done. */
+void uvc_vme_sample(void);
 
 #endif

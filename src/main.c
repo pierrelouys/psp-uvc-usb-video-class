@@ -136,6 +136,16 @@ static int vme_ok;
 #else
 #define TX_AUDIO_RING_SIZE	0
 #endif
+/*
+ * VME path: the whole frame is ONE UVC payload. The slots are laid out back to back with a stride of
+ * exactly one chunk's pixel data; the ME writes each chunk at slot + 12, so the data is contiguous and
+ * the only header (12 bytes, with EOF) sits just before it. The frame is still handed to the bus driver
+ * in 17 requests as the ME finishes each chunk, but every request but the last is a multiple of 512
+ * bytes, so the host sees no short packet until the end of the frame: one payload per frame instead of
+ * 17, which is what the host had to complete (and re-arm a read for) after every 16 rows.
+ */
+#define UVC_FRAME_STRIDE	UVC_CHUNK_DATA_SIZE
+#define VME_SET_SIZE		(UVC_FRAME_CHUNKS * UVC_FRAME_STRIDE + 64)
 #define TX_BLOCK_SIZE		(TX_BUF_COUNT * TX_BUF_STRIDE + TX_AUDIO_RING_SIZE + TX_BUF_ALIGN)
 
 _Static_assert(UVC_FRAME_H % UVC_CHUNK_ROWS == 0, "chunks must cover the frame exactly");
@@ -206,7 +216,7 @@ static int vme_slots_alloc(void)
 	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
 	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
 	unsigned int i;
-	unsigned int size = UVC_FRAME_CHUNKS * TX_BUF_STRIDE + 64;
+	unsigned int size = 2 * VME_SET_SIZE + 64;	/* two sets: ME converts frame N+1 while N is on the wire */
 
 	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
 		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_vme", types[i], size, NULL);
@@ -218,10 +228,10 @@ static int vme_slots_alloc(void)
 		}
 		vme_slots_blk = blk;
 		base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
-		memset(base, 0, UVC_FRAME_CHUNKS * TX_BUF_STRIDE);
-		sceKernelDcacheWritebackInvalidateRange(base, UVC_FRAME_CHUNKS * TX_BUF_STRIDE);
+		memset(base, 0, 2 * VME_SET_SIZE);
+		sceKernelDcacheWritebackInvalidateRange(base, 2 * VME_SET_SIZE);
 		vme_slots = base;
-		LOG("vme slots: %d x %u bytes at %p\n", UVC_FRAME_CHUNKS, (unsigned int)TX_BUF_STRIDE, base);
+		LOG("vme slots: %d x %u bytes (one payload per frame) at %p\n", UVC_FRAME_CHUNKS, (unsigned int)UVC_FRAME_STRIDE, base);
 		return 0;
 	}
 	return -1;
@@ -240,7 +250,7 @@ static int vme_stage_alloc(void)
 	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
 	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
 	unsigned int i;
-	unsigned int size = VME_STAGE_MAX + 64;
+	unsigned int size = 2 * VME_STAGE_MAX + 64;	/* two frames: one being converted, one being prefetched */
 
 	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
 		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_stage", types[i], size, NULL);
@@ -265,30 +275,237 @@ static void vme_stage_free(void)
 	vme_stage = NULL;
 }
 
-static int vme_stage_copy(const void *fb, int stride_px, int fmt)
+#if UVC_DEBUG
+/* Host-side time buckets, microseconds summed over the frames of one stats period. */
+static struct {
+	unsigned int frame, display, copy, hdr, wait_tiles, wait_sent, quiet, reqsend, tail_sent, finish, vblank;
+} hprof;
+#define PF_T(v)		unsigned int v = sceKernelGetSystemTimeLow()
+#define PF_ADD(f, v)	(hprof.f += sceKernelGetSystemTimeLow() - (v))
+#else
+#define PF_T(v)		(void)0
+#define PF_ADD(f, v)	(void)0
+#endif
+
+/* The VRAM -> RAM copy is done in 16-row chunks, interleaved with the ME conversion: the ME waits
+ * (mailbox counter) for the chunk it needs, the copy stays ahead of it. */
+static struct {
+	u32 sphys, dphys, chunk_bytes;
+	int next;
+} vcp;
+
+/*
+ * Frame prefetch (UVC_PREFETCH=1, default). The VRAM -> RAM copy (12-18 ms) used to sit in front of
+ * every frame. A helper thread now copies the *next* frame's scanout into the second staging buffer
+ * while the ME converts and USB sends the current one; send_frame then finds it ready. The copy is
+ * one sceDmacMemcpy in the helper thread, so it overlaps with everything the main thread waits for.
+ * The picture is up to one frame period older than before. UVC_PREFETCH=0 restores the old path.
+ */
+#ifndef UVC_PREFETCH
+#define UVC_PREFETCH	1
+#endif
+#define PFC_EV_REQ	1u
+#define PFC_EV_DONE	2u
+#define PFC_EV_QUIT	4u
+static struct {
+	SceUID evf, thid;
+	volatile int kicked, ok;
+	int fmt, stride;
+	u32 sphys, dphys, bytes;
+} pfc = { -1, -1, 0, 0, 0, 0, 0, 0, 0 };
+static int pfc_idx;	/* staging buffer holding the frame being converted now */
+
+static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, int *stride);
+
+/* UVC_PIPELINE=1 (default, needs UVC_PREFETCH=1): as soon as the ME has finished frame N, it is
+ * started on frame N+1 (already prefetched into RAM) into the second slot set, while the last chunks
+ * of N are still on the wire. send_frame then finds N+1 already converting (vpipe.pending). */
+#ifndef UVC_PIPELINE
+#define UVC_PIPELINE	1
+#endif
+static struct {
+	int pending;	/* the ME was started on the next frame by the previous send_frame */
+	int set;	/* slot set (0/1) holding / receiving the frame being sent next */
+} vpipe;
+static unsigned char *vme_set_base(int i)
+{
+	return vme_slots + (size_t)i * VME_SET_SIZE;
+}
+
+#if UVC_PREFETCH
+static int prefetch_thread(SceSize args, void *argp)
+{
+	(void)args;
+	(void)argp;
+	for (;;) {
+		u32 bits = 0;
+
+		if (sceKernelWaitEventFlag(pfc.evf, PFC_EV_REQ | PFC_EV_QUIT,
+					   PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, NULL) < 0)
+			break;
+		if (bits & PFC_EV_QUIT)
+			break;
+		pfc.ok = sceDmacMemcpy((void *)(0xA0000000u | pfc.dphys),
+				       (const void *)(0xA0000000u | pfc.sphys), pfc.bytes) >= 0;
+		sceKernelSetEventFlag(pfc.evf, PFC_EV_DONE);
+	}
+	return 0;
+}
+
+static void prefetch_start(void)
+{
+	if (!vme_stage || pfc.thid >= 0)
+		return;
+	pfc.evf = sceKernelCreateEventFlag("uvc_pf_evf", 0x200 /* PSP_EVENT_WAITMULTIPLE: the thread and send_frame wait on it at once */, 0, NULL);
+	if (pfc.evf < 0) {
+		pfc.evf = -1;
+		return;
+	}
+	pfc.thid = sceKernelCreateThread("uvc_prefetch", prefetch_thread, 0x40, 0x2000, 0, NULL);
+	if (pfc.thid < 0 || sceKernelStartThread(pfc.thid, 0, NULL) < 0) {
+		if (pfc.thid >= 0)
+			sceKernelDeleteThread(pfc.thid);
+		sceKernelDeleteEventFlag(pfc.evf);
+		pfc.thid = -1;
+		pfc.evf = -1;
+		return;
+	}
+	LOG("prefetch: copy thread started\n");
+}
+
+static void prefetch_stop(void)
+{
+	if (pfc.thid >= 0) {
+		SceUInt to = 500000;
+
+		sceKernelSetEventFlag(pfc.evf, PFC_EV_QUIT);
+		if (sceKernelWaitThreadEnd(pfc.thid, &to) < 0)
+			sceKernelTerminateThread(pfc.thid);
+		sceKernelDeleteThread(pfc.thid);
+	}
+	if (pfc.evf >= 0)
+		sceKernelDeleteEventFlag(pfc.evf);
+	pfc.thid = -1;
+	pfc.evf = -1;
+	pfc.kicked = 0;
+}
+
+/* Called right after the ME was started on the current frame: copy whatever is on screen now into
+ * the other staging buffer. */
+static void prefetch_kick(void)
+{
+	void *a = NULL;
+	int f = 0, w = 0, st = 0;
+	u32 phys, row;
+
+	if (pfc.thid < 0 || pfc.kicked || get_display_params_lcdc(&a, &f, &w, &st) < 0)
+		return;
+	phys = (u32)(uintptr_t)a & 0x1fffffffu;
+	if (phys < 0x04000000u || phys >= 0x04200000u)
+		return;
+	if (!(f == PSP_DISPLAY_PIXEL_FORMAT_565 || f == PSP_DISPLAY_PIXEL_FORMAT_5551 ||
+	      (f == PSP_DISPLAY_PIXEL_FORMAT_8888 && st == 512)))
+		return;
+	row = (u32)st * (f == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
+	if (row * UVC_FRAME_H > VME_STAGE_MAX)
+		return;
+	pfc.sphys = phys;
+	pfc.dphys = (u32)(uintptr_t)(vme_stage + (size_t)(pfc_idx ^ 1) * VME_STAGE_MAX) & 0x1fffffffu;
+	pfc.bytes = row * UVC_FRAME_H;
+	pfc.fmt = f;
+	pfc.stride = st;
+	pfc.ok = 0;
+	sceKernelClearEventFlag(pfc.evf, ~PFC_EV_DONE);
+	pfc.kicked = 1;
+	sceKernelSetEventFlag(pfc.evf, PFC_EV_REQ);
+}
+
+/* 1: the frame for this fmt/stride is in the other staging buffer, *src points at it. */
+static int prefetch_take(int fmt, int stride, const void **src)
+{
+	SceUInt to = 300000;
+
+	if (!pfc.kicked)
+		return 0;
+	pfc.kicked = 0;
+	if (sceKernelWaitEventFlag(pfc.evf, PFC_EV_DONE, PSP_EVENT_WAITOR, NULL, &to) < 0)
+		return 0;
+	if (!pfc.ok || pfc.fmt != fmt || pfc.stride != stride)
+		return 0;
+	pfc_idx ^= 1;
+	*src = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
+	return 1;
+}
+
+/* Non-blocking take for the pipeline: 1 if the prefetched frame is already in RAM. */
+static int prefetch_try_take(const void **src, int *fmt, int *stride)
+{
+	u32 bits = 0;
+
+	if (!pfc.kicked)
+		return 0;
+	if (sceKernelPollEventFlag(pfc.evf, PFC_EV_DONE, PSP_EVENT_WAITOR, &bits) < 0)
+		return 0;
+	pfc.kicked = 0;
+	if (!pfc.ok)
+		return 0;
+	pfc_idx ^= 1;
+	*src = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
+	*fmt = pfc.fmt;
+	*stride = pfc.stride;
+	return 1;
+}
+#else
+static int prefetch_try_take(const void **src, int *fmt, int *stride) { (void)src; (void)fmt; (void)stride; return 0; }
+static void prefetch_start(void) {}
+static void prefetch_stop(void) {}
+static void prefetch_kick(void) {}
+static int prefetch_take(int fmt, int stride, const void **src) { (void)fmt; (void)stride; (void)src; return 0; }
+#endif
+
+static int vme_stage_copy_begin(const void *fb, int stride_px, int fmt)
+{
+	unsigned char *stg = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
+	unsigned int row_bytes = (unsigned int)stride_px * (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
+
+	if (!vme_stage || row_bytes * UVC_FRAME_H > VME_STAGE_MAX)
+		return -1;
+	vcp.chunk_bytes = row_bytes * UVC_CHUNK_ROWS;
+	vcp.sphys = (u32)(uintptr_t)fb & 0x1fffffffu;
+	vcp.dphys = (u32)(uintptr_t)stg & 0x1fffffffu;
+	vcp.next = 0;
+	return 0;
+}
+
+/* Copies chunks until n are done and tells the ME. On failure the ME is released (garbage) and
+ * the caller falls back to the CPU. */
+static int vme_stage_copy_upto(int n)
 {
 	static int logged;
-	unsigned int row_bytes = (unsigned int)stride_px * (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
-	unsigned int chunk_bytes = row_bytes * UVC_CHUNK_ROWS;
-	unsigned int total = row_bytes * UVC_FRAME_H;
-	unsigned int off;
-	u32 sphys = (u32)(uintptr_t)fb & 0x1fffffffu;
-	u32 dphys = (u32)(uintptr_t)vme_stage & 0x1fffffffu;
+	PF_T(pf_c);
 
-	if (!vme_stage || total > VME_STAGE_MAX)
-		return -1;
-	for (off = 0; off < total; off += chunk_bytes) {
-		int ret = sceDmacMemcpy((void *)(0xA0000000u | (dphys + off)),
-					(const void *)(0xA0000000u | (sphys + off)), chunk_bytes);
+	if (n > UVC_FRAME_CHUNKS)
+		n = UVC_FRAME_CHUNKS;
+	/* One DMA call for everything still missing (a whole frame in the ungated path): 17 separate
+	 * calls cost ~25 ms per frame in the 00:27 log, the old single-call copy ~12 ms. */
+	while (vcp.next < n) {
+		u32 off = (u32)vcp.next * vcp.chunk_bytes;
+		int cnt = n - vcp.next;
+		int ret = sceDmacMemcpy((void *)(0xA0000000u | (vcp.dphys + off)),
+					(const void *)(0xA0000000u | (vcp.sphys + off)), vcp.chunk_bytes * (u32)cnt);
 
 		if (ret < 0) {
 			if (!logged) {
-				LOG("vme: sceDmacMemcpy failed: 0x%08X (fb %p, off %u)\n", ret, fb, off);
+				LOG("vme: sceDmacMemcpy failed: 0x%08X (chunk %d)\n", ret, vcp.next);
 				logged = 1;
 			}
+			uvc_vme_set_copied(0xffffu);
 			return ret;
 		}
+		vcp.next += cnt;
 	}
+	uvc_vme_set_copied((unsigned int)vcp.next);
+	PF_ADD(copy, pf_c);
 	return 0;
 }
 #endif
@@ -2060,18 +2277,6 @@ static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, in
 
 #define UVC_FRAME_PERIOD_US	(UVC_VBLANK_DIV * 16667u)
 
-#if UVC_DEBUG
-/* Host-side time buckets, microseconds summed over the frames of one stats period. */
-static struct {
-	unsigned int frame, display, copy, hdr, wait_tiles, wait_sent, quiet, reqsend, tail_sent, finish, vblank;
-} hprof;
-#define PF_T(v)		unsigned int v = sceKernelGetSystemTimeLow()
-#define PF_ADD(f, v)	(hprof.f += sceKernelGetSystemTimeLow() - (v))
-#else
-#define PF_T(v)		(void)0
-#define PF_ADD(f, v)	(void)0
-#endif
-
 struct stream_stats {
 	unsigned int frames;
 	unsigned int errors;
@@ -2089,48 +2294,199 @@ static void note_convert_path(int vme)
 	}
 }
 
-#if UVC_DEBUG
-#define hprof_copy_add(us)	(hprof.copy += (us))
-#else
-#define hprof_copy_add(us)	((void)(us))
+#if UVC_VME
+/*
+ * Deep transmit queue. The old loop kept ONE chunk on the wire: submit, wait for its completion
+ * callback, wake the thread, submit the next, so the bulk endpoint sat idle between all 17
+ * transfers (about 3.6 ms per 15 KB chunk, ~4 MB/s, 87% of the frame time in the log). Now every
+ * chunk has its own request and up to UVC_VQ_WINDOW of them are queued on the endpoint at once,
+ * so the controller streams them back to back. The chunk buffers are the ME's own slots, which
+ * are not reused until the frame has fully completed.
+ */
+#ifndef UVC_VQ_WINDOW
+#define UVC_VQ_WINDOW		8
+#endif
+#define VQ_N		(2 * UVC_FRAME_CHUNKS)	/* one request per chunk, for each of the two slot sets */
+static struct UsbbdDeviceRequest vq_req[VQ_N];
+static volatile int vq_rc[VQ_N];
+static volatile int vq_tx[VQ_N];
+static volatile int vq_done[VQ_N];
+static int vq_sub[VQ_N];	/* submitted and not yet seen complete */
+static int vq_tail[2];	/* the frame sent from this slot set may still be on the wire */
+
+static void vq_on_complete(struct UsbbdDeviceRequest *r)
+{
+	int i = (int)(r - vq_req);
+
+	if (i >= 0 && i < VQ_N) {
+		vq_rc[i] = r->returnCode;
+		vq_tx[i] = r->transmitted;
+		vq_done[i] = 1;
+	}
+	sceKernelSetEventFlag(uvc_frame_req_evflag, EVENT_FRAME_SENT);
+}
+
+/* 0: chunk i was sent, 1: cancelled by an abort, < 0: error */
+static int vq_wait(int i)
+{
+	while (!vq_done[i]) {
+		u32 ev = 0;
+		SceUInt to = FRAME_SEND_TIMEOUT_US;
+		int ret = sceKernelWaitEventFlagCB(uvc_frame_req_evflag, EVENT_STOP_STREAM | EVENT_FRAME_SENT,
+						   PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &ev, &to);
+
+		if (vq_done[i])
+			break;
+		if (ret < 0 || (ev & EVENT_STOP_STREAM))
+			return ret < 0 ? ret : UVC_ERR_STOPPED;
+	}
+	if (vq_rc[i] == -3)
+		return 1;
+	if (vq_rc[i] != 0)
+		return vq_rc[i];
+	if (vq_tx[i] != (int)vq_req[i].size)
+		return UVC_ERR_FRAME_SHORT;
+	return 0;
+}
+
+/* Cancels everything queued (both slot sets) and waits until the bus driver has given every
+ * submitted request back. */
+static void vq_abort(int unused)
+{
+	int i, any = 0;
+
+	(void)unused;
+	for (i = 0; i < VQ_N; i++)
+		any |= vq_sub[i] && !vq_done[i];
+	if (any)
+		sceUsbbdReqCancelAll(&endpoints[1]);
+	for (i = 0; i < VQ_N; i++) {
+		while (vq_sub[i] && !vq_done[i]) {
+			u32 ev = 0;
+			SceUInt to = FRAME_CANCEL_TIMEOUT_US;
+			int ret = sceKernelWaitEventFlag(uvc_frame_req_evflag, EVENT_FRAME_SENT,
+							 PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &ev, &to);
+
+			if (vq_done[i])
+				break;
+			if (ret < 0) {
+				LOG("Cancelled frame request %d never completed: 0x%08X\n", i, ret);
+				break;
+			}
+		}
+	}
+	for (i = 0; i < VQ_N; i++)
+		vq_sub[i] = 0;
+	vq_tail[0] = vq_tail[1] = 0;
+	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
+}
+
+/* Waits for every request submitted from slot set `set`. 0 ok, 1 aborted, < 0 error. */
+static int vq_wait_set(int set)
+{
+	int i, ret = 0;
+
+	for (i = set * UVC_FRAME_CHUNKS; i < (set + 1) * UVC_FRAME_CHUNKS && ret == 0; i++)
+		if (vq_sub[i])
+			ret = vq_wait(i);
+	for (i = set * UVC_FRAME_CHUNKS; i < (set + 1) * UVC_FRAME_CHUNKS; i++)
+		vq_sub[i] = 0;
+	vq_tail[set] = 0;
+	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
+	return ret;
+}
+#endif
+
+/* UVC_OVERLAP=1: copy VRAM->RAM in chunks while the ME converts (gated by MB_COPIED).
+ * UVC_OVERLAP=0: copy the whole frame first, then start the ME ungated (A/B for the 00:19 log, where
+ * the overlap did not lower CSC). */
+#ifndef UVC_OVERLAP
+#define UVC_OVERLAP 0
+#endif
+
+/* The one-shot VME VRAM-read probe: off by default. In the 00:32 log the VRAM mirror at +2 MB hung the
+ * ME's DMA (stage 0x201) and the plugin fell back to the CPU converter for the whole session. */
+#ifndef UVC_VRAM_PROBE
+#define UVC_VRAM_PROBE 0
 #endif
 
 #if UVC_VME
-static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, int fbfmt,
+static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, int fbfmt, int gated,
+					   int prefetched, int prefetch_ok, int pending,
 					   unsigned int *csc_us, unsigned int *send_us)
 {
-	static struct UsbbdDeviceRequest req[2];
-	int in_flight = 0;
+	unsigned char *slots = vme_set_base(vpipe.set);
+	int me_done = 0, finished = 0;
+	int nsub = 0;
+	int myset = vpipe.set;
+	int vb = myset * UVC_FRAME_CHUNKS;	/* first request index of this slot set */
 	int chunk;
 	int ret;
 	unsigned int t0 = sceKernelGetSystemTimeLow();
 	unsigned int t1 = t0;
 	PF_T(pf_h);
 
+	/* the frame sent from this slot set two frames ago must be off the wire before it is overwritten */
+	if (vq_tail[myset]) {
+		PF_T(pf_t);
+
+		ret = vq_wait_set(myset);
+		PF_ADD(wait_sent, pf_t);
+		if (ret != 0) {
+			vq_abort(0);
+			return ret < 0 ? ret : 0;
+		}
+	}
 	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
-		volatile u32 *h = (volatile u32 *)(0xA0000000u |
-			((uintptr_t)(vme_slots + (size_t)chunk * TX_BUF_STRIDE) & 0x1fffffffu));
-		u32 flags = UVC_STREAM_EOH;
+		vq_done[vb + chunk] = 0;
+		vq_sub[vb + chunk] = 0;
+	}
+
+	if (!pending) {
+		/* the one header of the frame's single payload: end of header, EOF, frame id */
+		volatile u32 *h = (volatile u32 *)(0xA0000000u | ((uintptr_t)slots & 0x1fffffffu));
+		u32 flags = UVC_STREAM_EOH | UVC_STREAM_EOF;
 
 		if (fid)
 			flags |= UVC_STREAM_FID;
-		if (chunk == UVC_FRAME_CHUNKS - 1)
-			flags |= UVC_STREAM_EOF;
 		h[0] = UVC_PAYLOAD_HEADER_SIZE | (flags << 8);
 		h[1] = 0;
 		h[2] = 0;
 	}
 
-	uvc_vme_start(fbaddr, fbstride, fbfmt, vme_slots, TX_BUF_STRIDE);
+#if !UVC_OVERLAP
+	if (!pending && gated && !prefetched && vme_stage_copy_upto(UVC_FRAME_CHUNKS) < 0)
+		return UVC_ERR_VME;
+	gated = 0;	/* frame is in RAM already: the ME never waits */
+#endif
+	if (!pending) {
+		uvc_vme_start(fbaddr, fbstride, fbfmt, slots, UVC_FRAME_STRIDE, gated);
+		if (prefetch_ok)
+			prefetch_kick();
+	}
+#if UVC_DEBUG
+	{
+		static unsigned int smp_n;
+
+		/* one frame in 90 is sampled (the host spins during it, so that frame is late) */
+		if (!pending && !gated && (++smp_n % 90) == 15)
+			uvc_vme_sample();
+	}
+#endif
 	PF_ADD(hdr, pf_h);
+	if (gated && vme_stage_copy_upto(2) < 0)
+		return UVC_ERR_VME;
 
 	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
-		struct UsbbdDeviceRequest *r = &req[chunk & 1];
+		struct UsbbdDeviceRequest *r = &vq_req[vb + chunk];
 		PF_T(pf_w);
 
-		if (uvc_vme_wait_tiles((unsigned int)(chunk + 1) * (UVC_CHUNK_ROWS / 2), VME_TIMEOUT_US) < 0) {
-			if (in_flight)
-				uvc_wait_chunk_sent();
+		if (gated && vme_stage_copy_upto(chunk + 3) < 0) {
+			vq_abort(nsub);
+			return UVC_ERR_VME;
+		}
+		if (!me_done && uvc_vme_wait_tiles((unsigned int)(chunk + 1) * (UVC_CHUNK_ROWS / 2), VME_TIMEOUT_US) < 0) {
+			vq_abort(nsub);
 			return UVC_ERR_VME;
 		}
 		PF_ADD(wait_tiles, pf_w);
@@ -2139,25 +2495,25 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 			*csc_us += t1 - t0;
 		}
 		if (!run) {
-			if (in_flight)
-				uvc_wait_chunk_sent();
+			vq_abort(nsub);
 			return UVC_ERR_STOPPED;
 		}
-		if (in_flight) {
+		if (chunk >= UVC_VQ_WINDOW) {
 			PF_T(pf_s);
 
-			ret = uvc_wait_chunk_sent();
+			ret = vq_wait(vb + chunk - UVC_VQ_WINDOW);
 			PF_ADD(wait_sent, pf_s);
-			in_flight = 0;
-			if (ret != 0)
+			if (ret != 0) {
+				vq_abort(nsub);
 				return ret < 0 ? ret : 0;
+			}
 		}
 		*r = (struct UsbbdDeviceRequest){
 			.endpoint = &endpoints[1],
-			.data = vme_slots + (size_t)chunk * TX_BUF_STRIDE,
-			.size = UVC_CHUNK_SIZE,
+			.data = slots + (size_t)chunk * UVC_FRAME_STRIDE,
+			.size = chunk == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE,
 			.isControlRequest = 0,
-			.onComplete = uvc_frame_send_req_on_complete,
+			.onComplete = vq_on_complete,
 			.transmitted = 0,
 			.returnCode = 0,
 			.next = NULL,
@@ -2167,7 +2523,8 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 		{
 			PF_T(pf_q);
 
-			video_wait_audio_quiet();
+			if (chunk == 0)
+				video_wait_audio_quiet();
 			PF_ADD(quiet, pf_q);
 		}
 		{
@@ -2176,18 +2533,63 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 			ret = sceUsbbdReqSend(r);
 			PF_ADD(reqsend, pf_r);
 		}
-		if (ret < 0)
+		if (ret < 0) {
+			vq_abort(nsub);
 			return ret;
-		in_flight = 1;
+		}
+		vq_sub[vb + chunk] = 1;
+		vq_tail[myset] = 1;
+		nsub++;
+#if UVC_PIPELINE
+		/* ME finished this frame: start it on the next one right away, into the other slot set */
+		if (!me_done && uvc_vme_is_done())
+			me_done = 1;
+		if (me_done && !finished && prefetch_ok && !vpipe.pending) {
+			const void *nsrc = NULL;
+			int nfmt = 0, nstride = 0;
+
+			if (prefetch_try_take(&nsrc, &nfmt, &nstride)) {
+				int nset = vpipe.set ^ 1;
+				unsigned char *nslots = vme_set_base(nset);
+
+				if (uvc_vme_finish(VME_TIMEOUT_US) < 0) {
+					vq_abort(nsub);
+					return UVC_ERR_VME;
+				}
+				finished = 1;
+				{
+					volatile u32 *hh = (volatile u32 *)(0xA0000000u | ((uintptr_t)nslots & 0x1fffffffu));
+					u32 fl = UVC_STREAM_EOH | UVC_STREAM_EOF;
+
+					if (!fid)
+						fl |= UVC_STREAM_FID;
+					hh[0] = UVC_PAYLOAD_HEADER_SIZE | (fl << 8);
+					hh[1] = 0;
+					hh[2] = 0;
+				}
+				uvc_vme_start(nsrc, nstride, nfmt, nslots, UVC_FRAME_STRIDE, 0);
+				prefetch_kick();
+				vpipe.set = nset;
+				vpipe.pending = 1;
+			}
+		}
+#endif
 	}
-	{
+	/*
+	 * If the ME was already started on the next frame (into the other slot set) the tail of this frame
+	 * stays on the wire and the next send_frame queues right behind it, with no idle gap and no wait for
+	 * the next vblank. Otherwise the same slot set is reused next frame: wait now.
+	 */
+	if (!vpipe.pending) {
 		PF_T(pf_f);
 
-		ret = uvc_wait_chunk_sent();
+		ret = vq_wait_set(myset);
+		if (ret != 0)
+			vq_abort(0);
 		PF_ADD(tail_sent, pf_f);
 	}
 	*send_us += sceKernelGetSystemTimeLow() - t1;
-	{
+	if (!finished) {
 		PF_T(pf_e);
 		int fr = uvc_vme_finish(VME_TIMEOUT_US);
 
@@ -2235,6 +2637,17 @@ static int send_frame(struct stream_stats *stats)
 	switch (uvc_probe_control_setting.bFormatIndex) {
 	case FORMAT_INDEX_UNCOMPRESSED_YUY2:
 #if UVC_VME
+		if (vme_ok && vpipe.pending) {
+			/* the previous send_frame already started the ME on this frame */
+			vpipe.pending = 0;
+			ret = convert_and_send_frame_yuy2_vme(fid, NULL, 0, 0, 0, 0, 1, 1, &csc_us, &send_us);
+			if (ret != UVC_ERR_VME) {
+				note_convert_path(1);
+				break;
+			}
+			vme_ok = 0;
+			LOG("VME conversion failed, converting on the CPU from now on\n");
+		}
 		if (vme_ok) {
 			u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
 			int vram = phys >= 0x04000000u && phys < 0x04200000u;
@@ -2244,25 +2657,44 @@ static int send_frame(struct stream_stats *stats)
 				      fbstride == 512);
 			const void *vsrc = fbaddr;
 
-			unsigned int copy_us = 0;
+			int gated = 0;
+
+			int prefetched = 0, prefetch_ok = 0;
 
 			if (fmt_ok && vram) {
-				unsigned int tc = sceKernelGetSystemTimeLow();
-
-				if (vme_stage_copy(fbaddr, fbstride, fbpixelformat) == 0)
-					vsrc = vme_stage;
-				else
+				if (prefetch_take(fbpixelformat, fbstride, &vsrc)) {
+					prefetched = 1;
+					gated = 1;
+					prefetch_ok = 1;
+				} else if (vme_stage_copy_begin(fbaddr, fbstride, fbpixelformat) == 0) {
+					vsrc = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
+					gated = 1;
+					prefetch_ok = 1;
+				} else {
 					fmt_ok = 0;
-				copy_us = sceKernelGetSystemTimeLow() - tc;
-				hprof_copy_add(copy_us);
+				}
 			} else if (phys < 0x08000000u) {
 				fmt_ok = 0;
 			}
+#if UVC_DEBUG
+			{
+				static int probed;
+
+				if (UVC_VRAM_PROBE && fmt_ok && vram && !probed) {
+					unsigned int bpp = fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u;
+
+					probed = 1;
+					if (uvc_vme_probe((const void *)((unsigned char *)fbaddr + 136u * (unsigned int)fbstride * bpp)) < 0) {
+						vme_ok = 0;
+						fmt_ok = 0;
+					}
+				}
+			}
+#endif
 			if (fmt_ok) {
-				ret = convert_and_send_frame_yuy2_vme(fid, (void *)vsrc, fbstride, fbpixelformat,
-								      &csc_us, &send_us);
+				ret = convert_and_send_frame_yuy2_vme(fid, (void *)vsrc, fbstride, fbpixelformat, gated,
+								      prefetched, prefetch_ok, 0, &csc_us, &send_us);
 				if (ret != UVC_ERR_VME) {
-					csc_us += copy_us;
 					note_convert_path(1);
 					break;
 				}
@@ -2348,6 +2780,7 @@ static void uvc_teardown(struct uvc_state *st)
 	}
 #if UVC_VME
 	if (vme_slots) {
+		prefetch_stop();
 		uvc_vme_shutdown();
 		vme_ok = 0;
 		vme_slots_free();
@@ -2469,6 +2902,8 @@ static int uvc_run(struct uvc_state *st)
 
 		vme_ok = (vret == 0);
 		LOGNOW("vme init: %d\n", vret);
+		if (vme_ok)
+			prefetch_start();
 	}
 #endif
 
@@ -2551,6 +2986,12 @@ static int uvc_run(struct uvc_state *st)
 			vblank_count = UVC_VBLANK_DIV - 1;
 		}
 #endif
+#if UVC_VME
+		/* the next frame was captured and converted by the previous send_frame: waiting for a vblank
+		 * now would only leave the USB idle (17 ms per frame in the 01:42 log) */
+		if (stream && vme_ok && vpipe.pending)
+			skip_vblank = 1;
+#endif
 		if (!skip_vblank)
 			sceDisplayWaitVblankStart();
 		PF_ADD(vblank, pf_v);
@@ -2629,17 +3070,16 @@ static int uvc_run(struct uvc_state *st)
 					unsigned int iv = wall / n;
 					unsigned int fr = hprof.frame / n, vb = hprof.vblank / n;
 
-					LOG("Host/frame us: interval %u | send_frame %u | vblank wait %u | loop other %u\n"
-					    "  inside send_frame: display %u | VRAM copy %u | hdr+ME start %u | wait ME tiles %u | "
-					    "wait USB sent %u | audio gate %u | ReqSend %u | final USB wait %u | ME finish %u | other %u\n",
-					    iv, fr, vb, iv > fr + vb ? iv - fr - vb : 0,
-					    hprof.display / n, hprof.copy / n, hprof.hdr / n, hprof.wait_tiles / n,
-					    hprof.wait_sent / n, hprof.quiet / n, hprof.reqsend / n, hprof.tail_sent / n,
-					    hprof.finish / n,
-					    fr > (hprof.display + hprof.copy + hprof.hdr + hprof.wait_tiles + hprof.wait_sent +
-						  hprof.quiet + hprof.reqsend + hprof.tail_sent + hprof.finish) / n ?
-						fr - (hprof.display + hprof.copy + hprof.hdr + hprof.wait_tiles + hprof.wait_sent +
-						      hprof.quiet + hprof.reqsend + hprof.tail_sent + hprof.finish) / n : 0);
+					unsigned int acc = (hprof.display + hprof.copy + hprof.hdr + hprof.wait_tiles + hprof.wait_sent +
+							    hprof.quiet + hprof.reqsend + hprof.tail_sent + hprof.finish) / n;
+
+					LOG("Host/frame us: interval %u | send_frame %u | vblank wait %u | loop other %u\n", iv, fr, vb,
+					    iv > fr + vb ? iv - fr - vb : 0);
+					LOG("  send_frame: display %u | VRAM copy %u | hdr+ME start %u | wait ME tiles %u | wait USB sent %u\n",
+					    hprof.display / n, hprof.copy / n, hprof.hdr / n, hprof.wait_tiles / n, hprof.wait_sent / n);
+					LOG("  send_frame: audio gate %u | ReqSend %u | final USB wait %u | ME finish %u | other %u\n",
+					    hprof.quiet / n, hprof.reqsend / n, hprof.tail_sent / n, hprof.finish / n,
+					    fr > acc ? fr - acc : 0);
 				}
 #if UVC_VME
 				uvc_vme_log_prof();
