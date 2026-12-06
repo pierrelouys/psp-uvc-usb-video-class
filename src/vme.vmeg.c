@@ -1,16 +1,14 @@
 /*
- * RGB565 -> YUY2 on the Media Engine's VME. This file is translated by vmegc (vme2/vmegc.py);
- * the toolkit is by Th6uD1nk / mcidclan (MIT, see vme2/LICENSE.md).
+ * RGB565 / RGB5551 / RGBA8888 -> YUY2 on the Media Engine's VME. This file is translated by vmegc
+ * (vme2/vmegc.py); the toolkit is by Th6uD1nk / mcidclan (MIT, see vme2/LICENSE.md).
  *
- * Per tile of 2 rows (960 pixels):
- *   ME DMA   : 2 rows of RGB565 from the framebuffer -> top0 (one pixel per word), parity mask -> top1
- *   VME      : one 16-bit YUY2 half-word per pixel: Y | (U for even pixels, V for odd pixels) << 8
- *   VME DMA  : half-words, as 32-bit words, -> outWords
- *   ME core  : packs two words into one 32-bit store, straight into the USB chunk slots
- * Chroma is taken from the pixel itself (no averaging over the pair).
- *
- * Nothing here has run on hardware. Whether the VME DMA can read a framebuffer that lives in VRAM
- * is not known; if the ME never answers, the plugin falls back to the CPU converter.
+ * Frame path, three stages, no CPU copy:
+ *   DMACPlus : Sc2Me channel (0xBC800180), one linked transfer per row, display buffer (VRAM) ->
+ *              ME eDRAM, rows packed (480 pixels each). Two frames live in eDRAM.
+ *   VME      : per tile of 2 rows (960 pixels): ONE DMA eDRAM -> top0, parity mask in top1, kernel,
+ *              ONE DMA back out, straight into the USB chunk slots.
+ *   USB      : sends the frame before.
+ * The DMACPlus fills one eDRAM half while the ME converts from the other.
  */
 #include <pspkernel.h>
 #include <string.h>
@@ -21,13 +19,17 @@
 
 #define VME_W		480
 #define VME_H		272
-#define VME_TILE_ROWS	2
-#define VME_TILE_PIX	(VME_W * VME_TILE_ROWS)
-#define VME_TILES	(VME_H / VME_TILE_ROWS)
-#define VME_CHUNK_ROWS	16
-#define VME_TILES_CHUNK	(VME_CHUNK_ROWS / VME_TILE_ROWS)
+#define VME_FRAME_PIX	(VME_W * VME_H)
+/* One VME run converts VME_RUN_PIX pixels: 1024 elements is the most a vmegc pipeline kernel takes
+ * (one 1024-word half of a scratchpad buffer, flow count 1023). The frame is packed in eDRAM and the
+ * output is one contiguous stream in the USB slots, so a run needs no row alignment: 127 runs of 1024
+ * pixels and one of 512. */
+#define VME_RUN_PIX	1024
+#define VME_RUNS	((VME_FRAME_PIX + VME_RUN_PIX - 1) / VME_RUN_PIX)
+/* Progress is published in units of 2 rows (960 pixels): the main thread waits for 16-row chunks. */
+#define VME_PROGRESS_PIX	(VME_W * 2)
+#define VME_TILES	(VME_FRAME_PIX / VME_PROGRESS_PIX)
 #define VME_HDR		12
-#define VME_TILE_BYTES	(VME_TILE_PIX * 2)
 
 #ifndef UVC_VME_SKIP_RESET
 #define UVC_VME_SKIP_RESET 0
@@ -43,12 +45,10 @@
 #define MB_DONE		1
 #define MB_ALIVE	2
 #define MB_FB		3
-#define MB_STRIDE	4
 #define MB_SLOTS	5
 #define MB_SSTRIDE	6
 #define MB_TILES	7
 #define MB_FMT		8
-#define MB_COPIED	10	/* chunks (16 rows) of the staged frame already in RAM; 0xffff = no gating */
 #define MB_PROBE	0xfffffffeu
 #define MB_COUNT	9	/* ME CP0 Count, published by the idle loop so the host can calibrate it */
 #define MB_STIME	11	/* 0xBC600000, published only while MB_SRC == 3 (host probing it) */
@@ -99,7 +99,7 @@ volatile Buffer outWords[1024];
 
 .kernel convert pipeline {
   .flow {
-    .count = 959;
+    .count = 1023;
     Slot sr = top0 & 31;
     Slot sg = (top0 & 2016) >> 5;
     Slot sb = (top0 & 63488) >> 11;
@@ -132,7 +132,7 @@ volatile Buffer outWords[1024];
 
 .kernel convert5551 pipeline {
   .flow {
-    .count = 959;
+    .count = 1023;
     Slot sr = top0 & 31;
     Slot sg = (top0 & 992) >> 4;
     Slot sb = (top0 & 31744) >> 10;
@@ -165,7 +165,7 @@ volatile Buffer outWords[1024];
 
 .kernel convert8888 pipeline {
   .flow {
-    .count = 991;
+    .count = 1023;
     Slot sr = top0 & 255;
     Slot sg = (top0 & 65280) >> 8;
     Slot sb0 = (top0 & 16711680) >> 16;
@@ -221,76 +221,178 @@ static inline void probe_dma(u32 value, u32 spad, u32 ctrl)
   meCoreDMACPrimWaitTransferFinish();
 }
 
-/* 8888 pixel input: 32-bit DMA main RAM -> top0 (what the generated .load did, minus the extra
- * Enable; done by hand so the step can be timed). */
-static inline void pix8888_load(u32 phys, u32 spadOffset)
+/* 8888 pixel input: 32-bit DMA eDRAM -> top0, one transfer for the whole run (the frame is packed). */
+static inline void pix8888_load(u32 phys, u32 spadOffset, u32 n)
 {
   vme_dma(MEMORY, ADDR, useg_mem(phys));
-  vme_dma(ITERATION, DIMS, 991);
+  vme_dma(ITERATION, DIMS, n - 1);
   vme_dma(SPAD, OFFSET, spadOffset);
   vme_dma(CTRL, VALUE, 0x40);
   meCoreDMACPrimWaitTransferFinish();
 }
 
 
-/* UVC_ME_EDRAM=1 (default): the DMAC reads main RAM at ~186 ns per element (the same for 16- and 32-bit
- * elements), 25 ms per frame, while its writes cost ~14 ns per word. The docs (reload README memory map,
- * vmeg arrays.md, transfers via 0x40000000) say the ME's local eDRAM at 0x40000000+offset is a normal DMAC
- * source. So the ME core first copies the tile it is about to convert from RAM into eDRAM with cached
- * line-fill bursts (hit-writeback-invalidate of the source lines first, the host rewrote them through
- * the uncached alias), and the DMAC reads the tile from eDRAM. The copy region is at 64 KB in the
- * eDRAM, clear of the reset handler at 0 and of the local stack at the top.
- * UVC_ME_EDRAM=0 restores the direct RAM reads. Sources below 0x08000000 (VRAM) or not word aligned
- * keep the direct path. */
-#ifndef UVC_ME_EDRAM
-#define UVC_ME_EDRAM	1
-#endif
-#define ED_PHYS		0x00010000u
-#define ED_UNC		((volatile u32 *)(0x40000000u | ED_PHYS))
-#define ED_TILE_WORDS	992u	/* 8888: 512 + 480 words; 565: 2 rows at +0 and +256 words */
+/*
+ * Frame transfer: DMACPlus Sc2Me channel, display buffer -> ME eDRAM (the "sc2me" sample, with the
+ * display buffer as the source). One linked-list item per row copies the 480 visible pixels of the
+ * row into a packed frame, so the ME's DMAC reads the whole tile (2 rows) as ONE contiguous
+ * transfer and the padding of the 512-pixel stride is never read. The CPU only fills the list and
+ * writes the first item into the channel registers; the hardware walks the rest.
+ *
+ * eDRAM layout (the ME's stack is at the top of the 2 MB, its handler at 0):
+ *   16-bit formats: halves at 0x110000 and 0x190000 (261,120 bytes each)
+ *   8888          : halves at 0x010000 and 0x090000 (522,240 bytes each, ends at 0x10F800)
+ * The two layouts do not overlap, so a format change in mid-stream cannot corrupt a frame in flight.
+ */
+#define ED16_BASE	0x00110000u
+#define ED32_BASE	0x00010000u
+#define ED_HALF_STRIDE	0x00080000u
+#define DP_ROWS		VME_H
+#define DP_LLI_WORDS	8u
+#define DP_LLI_BYTES	32u
+#define DP_SRC		((volatile u32 *)0xBC800180u)
+#define DP_DST		((volatile u32 *)0xBC800184u)
+#define DP_NEXT		((volatile u32 *)0xBC800188u)
+#define DP_CTRL		((volatile u32 *)0xBC80018Cu)
+#define DP_STAT		((volatile u32 *)0xBC800190u)
+/* Sc2Me control word of the sample: dst is the ME bus, width in both src and dst, burst 4 beats */
+#define DP_CTRL_WORD(w, n)	((1u << 25) | ((u32)(w) << 21) | ((u32)(w) << 18) | (1u << 15) | (1u << 12) | (u32)(n))
 
-static inline int ed_copy_ok(u32 phys)
+static SceUID dp_blk = -1;
+static volatile u32 *dp_unc;	/* uncached view of the list items */
+static u32 dp_phys;
+static struct {
+  u32 cls, wb;
+  int valid;
+} dp_cfg[2];
+
+unsigned int uvc_vme_frame_addr(int fmt, int half)
 {
-#if UVC_ME_EDRAM
-  return phys >= 0x08000000u && !(phys & 3u);
-#else
-  (void)phys;
-  return 0;
-#endif
+  return (fmt == 3 ? ED32_BASE : ED16_BASE) + (u32)half * ED_HALF_STRIDE;
 }
 
-/* Copy n words from RAM (phys) to eDRAM word offset off. */
-static inline void ed_copy(u32 phys, u32 off, u32 n)
+static int dp_init(void)
 {
-  u32 a = 0x80000000u | (phys & 0x1fffffffu);
-  u32 end = a + n * 4u;
-  const volatile u32 *s;
-  volatile u32 *d = ED_UNC + off;
-  u32 i, l;
+  u32 size = 2u * DP_ROWS * DP_LLI_BYTES + 64u;
+  u32 base, i;
+  static const int parts[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
+  static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+  SceUID blk = -1;
+  unsigned int k;
 
-  for (l = a & ~63u; l < end; l += 64u)
-    asm volatile("cache 0x1b, 0(%0)" :: "r"(l) : "memory");
-  asm volatile("sync" ::: "memory");
-  s = (const volatile u32 *)a;
-  for (i = 0; i + 8 <= n; i += 8) {
-    u32 w0 = s[i], w1 = s[i + 1], w2 = s[i + 2], w3 = s[i + 3];
-    u32 w4 = s[i + 4], w5 = s[i + 5], w6 = s[i + 6], w7 = s[i + 7];
-    d[i] = w0; d[i + 1] = w1; d[i + 2] = w2; d[i + 3] = w3;
-    d[i + 4] = w4; d[i + 5] = w5; d[i + 6] = w6; d[i + 7] = w7;
+  /* In a game the kernel partition is full (0x800200D6 in the log): fall back to the user partition,
+   * like the tx buffers and the VME slots do. The DMACPlus only needs the physical address. */
+  for (k = 0; k < 2 && blk < 0; k++) {
+    blk = sceKernelAllocPartitionMemory(parts[k], "uvc_dplli", types[k], size, NULL);
+    if (blk < 0)
+      LOG("vme: DMACPlus list alloc (%u bytes, partition %d) failed: 0x%08X\n", (unsigned int)size, parts[k], (unsigned int)blk);
   }
-  for (; i < n; i++)
-    d[i] = s[i];
-  asm volatile("sync" ::: "memory");
+  if (blk < 0)
+    return blk;
+  base = ((u32)sceKernelGetBlockHeadAddr(blk) + 63u) & ~63u;
+  dp_blk = blk;
+  dp_phys = PHYS(base);
+  dp_unc = (volatile u32 *)(0xA0000000u | dp_phys);
+  for (i = 0; i < 2u * DP_ROWS * DP_LLI_WORDS; i++)
+    dp_unc[i] = 0;
+  dp_cfg[0].valid = dp_cfg[1].valid = 0;
+  LOGNOW("vme: DMACPlus Sc2Me list at 0x%08x, %u items per half\n", (unsigned int)dp_phys, (unsigned int)DP_ROWS);
+  return 0;
 }
 
-/* UVC_VME_MASK_ONCE=1 (default): the constant parity mask is DMA'd into top1 once per frame
- * instead of once per tile (the log showed 13 ms/frame spent re-loading the same words). The
- * kernels only read top1 and write their result to the base buffers, and
- * vmeLibEnable/vmeLibDisable only gate the bus clocks, so the words should stay in place.
- * UVC_VME_MASK_ONCE=0 restores the per-tile upload if the picture turns out wrong. */
-#ifndef UVC_VME_MASK_ONCE
-#define UVC_VME_MASK_ONCE	1
-#endif
+static void dp_free(void)
+{
+  unsigned int t0 = sceKernelGetSystemTimeLow();
+
+  if (dp_blk < 0)
+    return;
+  while (*DP_STAT) {
+    if (sceKernelGetSystemTimeLow() - t0 > 50000u) {
+      LOG("vme: DMACPlus channel still busy at shutdown, list not freed\n");
+      return;
+    }
+    sceKernelDelayThread(100);
+  }
+  dp_unc = NULL;
+  sceKernelFreePartitionMemory(dp_blk);
+  dp_blk = -1;
+}
+
+/* Starts the copy of the displayed frame (fb: VRAM or RAM, row stride in pixels, fmt: 0/1/3) into
+ * eDRAM half 0 or 1. Returns at once; uvc_vme_frame_done()/uvc_vme_frame_wait() say when it is in. */
+int uvc_vme_frame_kick(const void *fb, int stride_px, int fmt, int half)
+{
+  static int logged;
+  u32 cls = fmt == 3, bpp = cls ? 4u : 2u;
+  u32 rb = VME_W * bpp, sb = (u32)stride_px * bpp, src = PHYS(fb), ed = uvc_vme_frame_addr(fmt, half);
+  u32 a = src | sb | rb | ed, wb, n, r, lp;
+  volatile u32 *l;
+  unsigned int t0;
+
+  if (!dp_unc || half < 0 || half > 1 || stride_px < VME_W)
+    return -1;
+  wb = !(a & 15u) ? 4u : !(a & 7u) ? 3u : !(a & 3u) ? 2u : !(a & 1u) ? 1u : 0u;
+  n = rb >> wb;
+  l = dp_unc + (u32)half * DP_ROWS * DP_LLI_WORDS;
+  lp = dp_phys + (u32)half * DP_ROWS * DP_LLI_BYTES;
+  t0 = sceKernelGetSystemTimeLow();
+  while (*DP_STAT) {
+    if (sceKernelGetSystemTimeLow() - t0 > 20000u) {
+      if (!logged) {
+        LOG("vme: DMACPlus Sc2Me channel busy, status 0x%08x\n", (unsigned int)*DP_STAT);
+        logged = 1;
+      }
+      return -2;
+    }
+  }
+  if (!dp_cfg[half].valid || dp_cfg[half].cls != cls || dp_cfg[half].wb != wb) {
+    for (r = 0; r < DP_ROWS; r++) {
+      volatile u32 *e = l + r * DP_LLI_WORDS;
+
+      e[1] = ed + r * rb;
+      e[2] = r + 1 < DP_ROWS ? lp + (r + 1) * DP_LLI_BYTES : 0;
+      e[3] = DP_CTRL_WORD(wb, n);
+      e[4] = 1;
+    }
+    dp_cfg[half].cls = cls;
+    dp_cfg[half].wb = wb;
+    dp_cfg[half].valid = 1;
+  }
+  for (r = 0; r < DP_ROWS; r++)
+    l[r * DP_LLI_WORDS] = src + r * sb;
+  asm volatile("sync" ::: "memory");
+  *DP_SRC = l[0];
+  *DP_DST = l[1];
+  *DP_NEXT = l[2];
+  *DP_CTRL = l[3];
+  *DP_STAT = l[4];
+  asm volatile("sync" ::: "memory");
+  return 0;
+}
+
+int uvc_vme_frame_done(void)
+{
+  asm volatile("sync" ::: "memory");
+  return *DP_STAT == 0;
+}
+
+int uvc_vme_frame_wait(unsigned int timeout_us)
+{
+  unsigned int t0 = sceKernelGetSystemTimeLow();
+
+  while (!uvc_vme_frame_done()) {
+    if (sceKernelGetSystemTimeLow() - t0 > timeout_us) {
+      LOG("vme: DMACPlus frame copy timeout after %u us, status 0x%08x\n", timeout_us, (unsigned int)*DP_STAT);
+      return -2;
+    }
+    sceKernelDelayThread(50);
+  }
+  return 0;
+}
+
+/* The constant parity mask is DMA'd into top1 once per frame, not once per tile: the kernels only read
+ * top1 and write their result to the base buffers, and vmeLibEnable/vmeLibDisable only gate the bus
+ * clocks, so the words stay in place. */
 
 /* UVC_ME_QUIET=1 (default): switch off the hardware block at 0xBCC00000 that, by default, keeps working
  * in the background on the local eDRAM. The reload README (section "The 0xBCC00000 Registers") gives
@@ -349,9 +451,9 @@ void meLibOnProcess(void)
 
   while (1) {
     u32 cmd = mb[MB_CMD];
-    u32 fb, stride_bytes, slots, sstride, fmt;
+    u32 fb, bpp, slots, fmt;
     u32 f0, f1, a_en = 0, a_mask = 0, a_pix = 0, a_ker = 0, a_out = 0, a_out2 = 0, a_gate = 0, a_tail = 0, k_max = 0, t_max = 0;
-    int tile;
+    int run;
 
     if (cmd == seen) {
       volatile int i;
@@ -407,130 +509,78 @@ void meLibOnProcess(void)
     f0 = me_count();
     fb = mb[MB_FB];
     fmt = mb[MB_FMT];
-    stride_bytes = mb[MB_STRIDE] * (fmt == 3 ? 4 : 2);
+    bpp = fmt == 3 ? 4 : 2;
     slots = mb[MB_SLOTS];
-    sstride = mb[MB_SSTRIDE];
 
-#if UVC_VME_MASK_ONCE
     {
       u32 cm0, cm1;
 
       UVC_ME_STAGE(0x14);
       cm0 = me_count();
       vmeLibEnable();
-      vmeLibMemTo16((u32)me_mask16, VME_TOP_BUFF1_WOFF, 992, VME_DMAC_TRANSFERT_WAIT_FINISH);
+      vmeLibMemTo16((u32)me_mask16, VME_TOP_BUFF1_WOFF, VME_RUN_PIX, VME_DMAC_TRANSFERT_WAIT_FINISH);
       vmeLibDisable();
       cm1 = me_count();
       a_mask += cm1 - cm0;
     }
-#endif
-    for (tile = 0; tile < VME_TILES; tile++) {
-      u32 src0 = fb + (u32)(tile * VME_TILE_ROWS) * stride_bytes;
-      u32 dst = slots + (u32)(tile / VME_TILES_CHUNK) * sstride + VME_HDR +
-        (u32)(tile % VME_TILES_CHUNK) * VME_TILE_BYTES;
-      u32 c0, c1, ca, cb, c3, c4, c5, c7, cg0 = 0, cg1 = 0, c5a = 0;
+    for (run = 0; run < VME_RUNS; run++) {
+      /* the frame is in eDRAM, rows packed: a run is one contiguous stretch of up to 1024 pixels.
+       * The output is the contiguous YUY2 stream that starts VME_HDR bytes into the slots (the slot
+       * stride is exactly 16 rows of data). Only the last run is short (512): the kernel still runs
+       * over 1024 elements, but only the real ones are read in and written out. */
+      u32 first = (u32)run * VME_RUN_PIX;
+      u32 n = VME_FRAME_PIX - first;
+      u32 src0 = fb + first * bpp;
+      u32 dst = slots + VME_HDR + first * 2u;
+      u32 done_px, c0, c1, c3, c4, c5, c7;
 
-      /* Staged frame: the main CPU copies it chunk by chunk, wait for the chunk this tile is in */
-      if ((tile % VME_TILES_CHUNK) == 0) {
-        u32 need = (u32)(tile / VME_TILES_CHUNK);
-
-        cg0 = me_count();
-        UVC_ME_STAGE(0x17);
-        while (mb[MB_COPIED] <= need)
-          ;
-        cg1 = me_count();
-        a_gate += cg1 - cg0;
-      }
-
+      if (n > VME_RUN_PIX)
+        n = VME_RUN_PIX;
       /* Every @kernel call ends with vmeLibDisable() (vmeg docs, blocks.md 11.2), and the DMAs
-       * below need the VME enabled: without this, every tile after the first got no input. */
+       * below need the VME enabled: without this, every run after the first got no input. */
       UVC_ME_STAGE(0x10);
       c0 = me_count();
       vmeLibEnable();
       c1 = me_count();
+      UVC_ME_STAGE(0x15);
+      if (fmt == 3)
+        pix8888_load(src0, VME_TOP_BUFF0_WOFF, n);
+      else
+        vmeLibMemTo16(src0, VME_TOP_BUFF0_WOFF, n, VME_DMAC_TRANSFERT_WAIT_FINISH);
+      c3 = me_count();
+      a_pix += c3 - c1;
+      UVC_ME_STAGE(0x11);
+      UVC_KT_BEGIN();
       if (fmt == 3) {
-        ca = me_count();
-#if !UVC_VME_MASK_ONCE
-        UVC_ME_STAGE(0x14);
-        vmeLibMemTo16((u32)me_mask16, VME_TOP_BUFF1_WOFF, 992,
-                      VME_DMAC_TRANSFERT_WAIT_FINISH);
-#endif
-        cb = me_count();
-        UVC_ME_STAGE(0x15);
-        if (ed_copy_ok(PHYS(src0))) {
-          ed_copy(PHYS(src0), 0, ED_TILE_WORDS);
-          pix8888_load(ED_PHYS, VME_TOP_BUFF0_WOFF);
-        } else {
-          pix8888_load(src0, VME_TOP_BUFF0_WOFF);
-        }
-        c3 = me_count();
-        a_mask += cb - ca;
-        a_pix += c3 - cb;
-        UVC_ME_STAGE(0x11);
-        UVC_KT_BEGIN();
         @kernel convert8888 config | exec {
           c4 = me_count();
           UVC_ME_STAGE(0x12);
-          vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
-          c5a = me_count();
-          UVC_ME_STAGE(0x16);
-          vmeLibMemFrom16(dst + VME_W * 2, VME_BASE_BUFF0_WOFF + 0x400 + 512, VME_W,
-                          VME_DMAC_TRANSFERT_WAIT_FINISH);
+          vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, n, VME_DMAC_TRANSFERT_WAIT_FINISH);
+          c5 = me_count();
+        }
+      } else if (fmt == 1) {
+        @kernel convert5551 config | exec {
+          c4 = me_count();
+          UVC_ME_STAGE(0x12);
+          vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, n, VME_DMAC_TRANSFERT_WAIT_FINISH);
           c5 = me_count();
         }
       } else {
-        ca = me_count();
-        UVC_ME_STAGE(0x15);
-        if (ed_copy_ok(PHYS(src0)) && ed_copy_ok(PHYS(src0 + stride_bytes))) {
-          ed_copy(PHYS(src0), 0, VME_W / 2);
-          ed_copy(PHYS(src0 + stride_bytes), 256, VME_W / 2);
-          vmeLibMemTo16(ED_PHYS, VME_TOP_BUFF0_WOFF, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
-          vmeLibMemTo16(ED_PHYS + 1024u, VME_TOP_BUFF0_WOFF + VME_W, VME_W,
-                        VME_DMAC_TRANSFERT_WAIT_FINISH);
-        } else {
-          vmeLibMemTo16(src0, VME_TOP_BUFF0_WOFF, VME_W, VME_DMAC_TRANSFERT_WAIT_FINISH);
-          vmeLibMemTo16(src0 + stride_bytes, VME_TOP_BUFF0_WOFF + VME_W, VME_W,
-                        VME_DMAC_TRANSFERT_WAIT_FINISH);
-        }
-        cb = me_count();
-#if !UVC_VME_MASK_ONCE
-        UVC_ME_STAGE(0x14);
-        vmeLibMemTo16((u32)me_mask16, VME_TOP_BUFF1_WOFF, VME_TILE_PIX,
-                      VME_DMAC_TRANSFERT_WAIT_FINISH);
-#endif
-        c3 = me_count();
-        a_pix += cb - ca;
-        a_mask += c3 - cb;
-        UVC_ME_STAGE(0x11);
-        UVC_KT_BEGIN();
-        if (fmt == 1) {
-          @kernel convert5551 config | exec {
-            c4 = me_count();
-            UVC_ME_STAGE(0x12);
-            vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, VME_TILE_PIX, VME_DMAC_TRANSFERT_WAIT_FINISH);
-            c5 = me_count();
-          }
-        } else {
-          @kernel convert config | exec {
-            c4 = me_count();
-            UVC_ME_STAGE(0x12);
-            vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, VME_TILE_PIX, VME_DMAC_TRANSFERT_WAIT_FINISH);
-            c5 = me_count();
-          }
+        @kernel convert config | exec {
+          c4 = me_count();
+          UVC_ME_STAGE(0x12);
+          vmeLibMemFrom16(dst, VME_BASE_BUFF0_WOFF + 0x400, n, VME_DMAC_TRANSFERT_WAIT_FINISH);
+          c5 = me_count();
         }
       }
 
-      mb[MB_TILES] = ((cmd & 0xffffffu) << 8) | ((u32)tile + 1);
+      done_px = first + n;
+      mb[MB_TILES] = ((cmd & 0xffffffu) << 8) | (done_px / VME_PROGRESS_PIX);
       UVC_ME_STAGE(0x13);
       c7 = me_count();
       a_en += c1 - c0;
       a_ker += c4 - c3;
-      if (fmt == 3) {
-        a_out += c5a - c4;
-        a_out2 += c5 - c5a;
-      } else {
-        a_out += c5 - c4;
-      }
+      a_out += c5 - c4;
       a_tail += c7 - c5;
       if (c4 - c3 > k_max)
         k_max = c4 - c3;
@@ -547,7 +597,7 @@ void meLibOnProcess(void)
     pr[PR_TOTAL] = f1 - f0;
     pr[PR_KMAX] = k_max;
     pr[PR_TMAX] = t_max;
-    pr[PR_TILES] = VME_TILES;
+    pr[PR_TILES] = VME_RUNS;
     pr[PR_OUT2] = a_out2;
     pr[PR_GATE] = a_gate;
     {
@@ -589,6 +639,8 @@ int uvc_vme_init(void)
 	LOGNOW("vme: init: UVC_VME_SKIP_RESET=1, ME reset skipped on purpose, VME disabled\n");
 	return -1;
 #endif
+	if ((i = dp_init()) < 0)
+		return i;
 	id = meLibKernelInit();
 	LOGNOW("vme: init: meLibKernelInit returned %d, ME stage %u\n", id, (unsigned int)*HOST_STAGE_PTR);
 	if (id < 0)
@@ -618,6 +670,7 @@ void uvc_vme_shutdown(void)
   volatile u32 *rst = (volatile u32 *)0xbc10004c;
   int i;
 
+  dp_free();
   if (!mb[MB_ALIVE])
     return;
   mb[MB_CMD] = MB_QUIT;
@@ -726,13 +779,13 @@ void uvc_vme_log_prof(void)
     return;	/* no ME clock: see the "vme sample" lines */
   }
   sum = hp.en + hp.mask + hp.pix + hp.ker + hp.out + hp.out2 + hp.gate + hp.tail;
-  LOG("ME clock %u frames, us.d per frame (136 tiles): total %u.%u | enable %u.%u | mask-DMA %u.%u | pixel-DMA %u.%u\n",
+  LOG("ME clock %u frames, us.d per frame (128 runs): total %u.%u | enable %u.%u | mask-DMA %u.%u | pixel-DMA %u.%u\n",
       (unsigned int)n, US(hp.tot / n), US(hp.en / n), US(hp.mask / n), US(hp.pix / n));
   LOG("ME clock: kernel %u.%u | out-DMA1 %u.%u | out-DMA2 %u.%u | copy-gate %u.%u | tail %u.%u | unaccounted %u.%u\n",
       US(hp.ker / n), US(hp.out / n), US(hp.out2 / n), US(hp.gate / n), US(hp.tail / n),
       US((hp.tot - sum) / n));
   LOG("ME clock: worst kernel %u.%u | worst tile %u.%u | avg tile %u.%u\n", US(hp.kmax), US(hp.tmax),
-      US(hp.tot / n / VME_TILES));
+      US(hp.tot / n / VME_RUNS));
 #if defined(UVC_DEBUG) && UVC_DEBUG
   {
     u32 regs = 0, wait = 0;
@@ -827,18 +880,17 @@ void uvc_vme_sample(void)
   }
 }
 
-int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride, int gated)
+/* edaddr: ME eDRAM address of a packed frame (uvc_vme_frame_addr), already copied in. */
+int uvc_vme_start(unsigned int edaddr, int fmt, void *slots, unsigned int slot_stride)
 {
   volatile u32 *mb = HUNC(me_mbox_mem);
 
   run_t0 = sceKernelGetSystemTimeLow();
-  mb[MB_FB] = PHYS(fb);
-  mb[MB_STRIDE] = (u32)stride_px;
+  mb[MB_FB] = edaddr;
   mb[MB_FMT] = (u32)fmt;
   mb[MB_SLOTS] = PHYS(slots);
   mb[MB_SSTRIDE] = slot_stride;
   mb[MB_TILES] = 0;
-  mb[MB_COPIED] = gated ? 0 : 0xffffu;
   asm volatile("sync" ::: "memory");
   seq++;
   if (seq == 0 || seq == MB_QUIT)
@@ -846,28 +898,26 @@ int uvc_vme_start(const void *fb, int stride_px, int fmt, void *slots, unsigned 
   mb[MB_CMD] = seq;
   asm volatile("sync" ::: "memory");
   if (seq == 1)
-    LOG("vme: first frame: fb %p (phys 0x%08x) stride %d fmt %d, slots %p\n", fb, (unsigned int)PHYS(fb),
-        stride_px, fmt, slots);
+    LOG("vme: first frame: eDRAM 0x%08x fmt %d, slots %p\n", edaddr, fmt, slots);
   return 0;
 }
 
 /* Queue the next frame while the ME is still converting the current one (the ME read the parameters of
  * the current frame when it started). MB_CMD is written last: the ME core starts the queued frame by
  * itself the moment it finishes the current one, with no wait for this thread to be scheduled. The tile
- * counter the ME writes carries the frame number, so the host needs no reset. Always ungated. */
-int uvc_vme_arm(const void *fb, int stride_px, int fmt, void *slots, unsigned int slot_stride)
+ * counter the ME writes carries the frame number, so the host needs no reset. The frame must already
+ * be in its eDRAM half. */
+int uvc_vme_arm(unsigned int edaddr, int fmt, void *slots, unsigned int slot_stride)
 {
   volatile u32 *mb = HUNC(me_mbox_mem);
   u32 s = seq + 1;
 
   if (s == 0 || s == MB_QUIT)
     s = 1;
-  mb[MB_FB] = PHYS(fb);
-  mb[MB_STRIDE] = (u32)stride_px;
+  mb[MB_FB] = edaddr;
   mb[MB_FMT] = (u32)fmt;
   mb[MB_SLOTS] = PHYS(slots);
   mb[MB_SSTRIDE] = slot_stride;
-  mb[MB_COPIED] = 0xffffu;
   asm volatile("sync" ::: "memory");
   mb[MB_CMD] = s;
   asm volatile("sync" ::: "memory");
@@ -959,15 +1009,6 @@ int uvc_vme_finish(unsigned int timeout_us)
 unsigned int uvc_vme_last_us(void)
 {
   return last_us;
-}
-
-void uvc_vme_set_copied(unsigned int chunks)
-{
-  volatile u32 *mb = HUNC(me_mbox_mem);
-
-  asm volatile("sync" ::: "memory");
-  mb[MB_COPIED] = chunks;
-  asm volatile("sync" ::: "memory");
 }
 
 /* One-shot: can the VME DMA read the framebuffer in VRAM directly? vram points at 256 words of the

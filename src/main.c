@@ -115,10 +115,6 @@ static volatile int frame_req_transmitted;
 #define VME_TIMEOUT_US		400000u
 static unsigned char *vme_slots;
 static SceUID vme_slots_blk = -1;
-#define VME_STAGE_MAX		(542 * 272 * 4)
-static unsigned char *vme_stage;
-static SceUID vme_stage_blk = -1;
-extern int sceDmacMemcpy(void *dst, const void *src, unsigned int n);
 static int vme_ok;
 #endif
 
@@ -245,36 +241,6 @@ static void vme_slots_free(void)
 	vme_slots = NULL;
 }
 
-static int vme_stage_alloc(void)
-{
-	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
-	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
-	unsigned int i;
-	unsigned int size = 2 * VME_STAGE_MAX + 64;	/* two frames: one being converted, one being prefetched */
-
-	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
-		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_stage", types[i], size, NULL);
-
-		if (blk < 0) {
-			LOG("vme stage alloc (%u bytes) failed: 0x%08X\n", size, blk);
-			continue;
-		}
-		vme_stage_blk = blk;
-		vme_stage = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
-		LOG("vme stage: %u bytes at %p\n", (unsigned int)VME_STAGE_MAX, vme_stage);
-		return 0;
-	}
-	return -1;
-}
-
-static void vme_stage_free(void)
-{
-	if (vme_stage_blk >= 0)
-		sceKernelFreePartitionMemory(vme_stage_blk);
-	vme_stage_blk = -1;
-	vme_stage = NULL;
-}
-
 #endif /* UVC_VME */
 
 #if UVC_DEBUG
@@ -291,225 +257,111 @@ static struct {
 
 #if UVC_VME
 
-/* The VRAM -> RAM copy is done in 16-row chunks, interleaved with the ME conversion: the ME waits
- * (mailbox counter) for the chunk it needs, the copy stays ahead of it. */
-static struct {
-	u32 sphys, dphys, chunk_bytes;
-	int next;
-} vcp;
-
 /*
- * Frame prefetch (UVC_PREFETCH=1, default). The VRAM -> RAM copy (12-18 ms) used to sit in front of
- * every frame. A helper thread now copies the *next* frame's scanout into the second staging buffer
- * while the ME converts and USB sends the current one; send_frame then finds it ready. The copy is
- * one sceDmacMemcpy in the helper thread, so it overlaps with everything the main thread waits for.
- * The picture is up to one frame period older than before. UVC_PREFETCH=0 restores the old path.
+ * Frame transfer. The display buffer is copied into the Media Engine's eDRAM by the DMACPlus Sc2Me
+ * channel (vme.vmeg.c): one linked transfer per row, no CPU copy, no RAM staging buffer, no copy
+ * thread. The eDRAM holds two frames: the ME converts one while the channel fills the other, and USB
+ * sends the frame before. The picture is up to one frame period older than a direct read.
  */
-#ifndef UVC_PREFETCH
-#define UVC_PREFETCH	1
-#endif
-#define PFC_EV_REQ	1u
-#define PFC_EV_DONE	2u
-#define PFC_EV_QUIT	4u
 static struct {
-	SceUID evf, thid;
-	volatile int kicked, ok;
-	int fmt, stride;
-	u32 sphys, dphys, bytes;
-} pfc = { -1, -1, 0, 0, 0, 0, 0, 0, 0 };
-static int pfc_idx;	/* staging buffer holding the frame being converted now */
+	int kicked, fmt, stride;
+} pfc;
+static int pfc_idx;    /* eDRAM half holding the frame being converted now */
 
 static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, int *stride);
 
-/* UVC_PIPELINE=1 (default, needs UVC_PREFETCH=1): as soon as the ME has finished frame N, it is
- * started on frame N+1 (already prefetched into RAM) into the second slot set, while the last chunks
- * of N are still on the wire. send_frame then finds N+1 already converting (vpipe.pending). */
+/* As soon as the ME has finished frame N, it is started on frame N+1 (already in eDRAM) into the second
+ * slot set, while the last chunks of N are still on the wire. send_frame then finds N+1 already
+ * converting (vpipe.pending). */
 #ifndef UVC_PIPELINE
-#define UVC_PIPELINE	1
+#define UVC_PIPELINE    1
 #endif
 static struct {
-	int pending;	/* the ME was started on the next frame by the previous send_frame */
-	int set;	/* slot set (0/1) holding / receiving the frame being sent next */
+	int pending;    /* the ME was started on the next frame by the previous send_frame */
+	int set;    /* slot set (0/1) holding / receiving the frame being sent next */
 } vpipe;
 static unsigned char *vme_set_base(int i)
 {
 	return vme_slots + (size_t)i * VME_SET_SIZE;
 }
 
-#if UVC_PREFETCH
-static int prefetch_thread(SceSize args, void *argp)
+static int vme_frame_geom_ok(u32 phys, int fmt, int stride)
 {
-	(void)args;
-	(void)argp;
-	for (;;) {
-		u32 bits = 0;
-
-		if (sceKernelWaitEventFlag(pfc.evf, PFC_EV_REQ | PFC_EV_QUIT,
-					   PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits, NULL) < 0)
-			break;
-		if (bits & PFC_EV_QUIT)
-			break;
-		pfc.ok = sceDmacMemcpy((void *)(0xA0000000u | pfc.dphys),
-				       (const void *)(0xA0000000u | pfc.sphys), pfc.bytes) >= 0;
-		sceKernelSetEventFlag(pfc.evf, PFC_EV_DONE);
-	}
-	return 0;
+	if (!(fmt == PSP_DISPLAY_PIXEL_FORMAT_565 || fmt == PSP_DISPLAY_PIXEL_FORMAT_5551 ||
+		  fmt == PSP_DISPLAY_PIXEL_FORMAT_8888))
+		return 0;
+	if (stride < UVC_FRAME_W)
+		return 0;
+	return (phys >= 0x04000000u && phys < 0x04200000u) || (phys >= 0x08000000u && phys < 0x0c000000u);
 }
 
 static void prefetch_start(void)
 {
-	if (!vme_stage || pfc.thid >= 0)
-		return;
-	pfc.evf = sceKernelCreateEventFlag("uvc_pf_evf", 0x200 /* PSP_EVENT_WAITMULTIPLE: the thread and send_frame wait on it at once */, 0, NULL);
-	if (pfc.evf < 0) {
-		pfc.evf = -1;
-		return;
-	}
-	pfc.thid = sceKernelCreateThread("uvc_prefetch", prefetch_thread, 0x40, 0x2000, 0, NULL);
-	if (pfc.thid < 0 || sceKernelStartThread(pfc.thid, 0, NULL) < 0) {
-		if (pfc.thid >= 0)
-			sceKernelDeleteThread(pfc.thid);
-		sceKernelDeleteEventFlag(pfc.evf);
-		pfc.thid = -1;
-		pfc.evf = -1;
-		return;
-	}
-	LOG("prefetch: copy thread started\n");
+	pfc.kicked = 0;
+	pfc_idx = 0;
 }
 
 static void prefetch_stop(void)
 {
-	if (pfc.thid >= 0) {
-		SceUInt to = 500000;
-
-		sceKernelSetEventFlag(pfc.evf, PFC_EV_QUIT);
-		if (sceKernelWaitThreadEnd(pfc.thid, &to) < 0)
-			sceKernelTerminateThread(pfc.thid);
-		sceKernelDeleteThread(pfc.thid);
-	}
-	if (pfc.evf >= 0)
-		sceKernelDeleteEventFlag(pfc.evf);
-	pfc.thid = -1;
-	pfc.evf = -1;
+	if (pfc.kicked)
+		uvc_vme_frame_wait(500000);
 	pfc.kicked = 0;
 }
 
-/* Called right after the ME was started on the current frame: copy whatever is on screen now into
- * the other staging buffer. */
+/* Copy whatever is on screen now into the eDRAM half the ME is not reading. */
 static void prefetch_kick(void)
 {
 	void *a = NULL;
 	int f = 0, w = 0, st = 0;
-	u32 phys, row;
+	u32 phys;
 
-	if (pfc.thid < 0 || pfc.kicked || get_display_params_lcdc(&a, &f, &w, &st) < 0)
+	if (pfc.kicked || get_display_params_lcdc(&a, &f, &w, &st) < 0)
 		return;
 	phys = (u32)(uintptr_t)a & 0x1fffffffu;
-	if (phys < 0x04000000u || phys >= 0x04200000u)
+	if (!vme_frame_geom_ok(phys, f, st))
 		return;
-	if (!(f == PSP_DISPLAY_PIXEL_FORMAT_565 || f == PSP_DISPLAY_PIXEL_FORMAT_5551 ||
-	      (f == PSP_DISPLAY_PIXEL_FORMAT_8888 && st == 512)))
+	if (uvc_vme_frame_kick((const void *)(uintptr_t)phys, st, f, pfc_idx ^ 1) < 0)
 		return;
-	row = (u32)st * (f == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
-	if (row * UVC_FRAME_H > VME_STAGE_MAX)
-		return;
-	pfc.sphys = phys;
-	pfc.dphys = (u32)(uintptr_t)(vme_stage + (size_t)(pfc_idx ^ 1) * VME_STAGE_MAX) & 0x1fffffffu;
-	pfc.bytes = row * UVC_FRAME_H;
 	pfc.fmt = f;
 	pfc.stride = st;
-	pfc.ok = 0;
-	sceKernelClearEventFlag(pfc.evf, ~PFC_EV_DONE);
 	pfc.kicked = 1;
-	sceKernelSetEventFlag(pfc.evf, PFC_EV_REQ);
 }
 
-/* 1: the frame for this fmt/stride is in the other staging buffer, *src points at it. */
-static int prefetch_take(int fmt, int stride, const void **src)
+/* 1: the frame for this fmt/stride is in the other eDRAM half, *ed is its eDRAM address. */
+static int prefetch_take(int fmt, int stride, u32 *ed)
 {
-	SceUInt to = 300000;
-
 	if (!pfc.kicked)
 		return 0;
 	pfc.kicked = 0;
-	if (sceKernelWaitEventFlag(pfc.evf, PFC_EV_DONE, PSP_EVENT_WAITOR, NULL, &to) < 0)
+	if (uvc_vme_frame_wait(300000) < 0)
 		return 0;
-	if (!pfc.ok || pfc.fmt != fmt || pfc.stride != stride)
+	if (pfc.fmt != fmt || pfc.stride != stride)
 		return 0;
 	pfc_idx ^= 1;
-	*src = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
+	*ed = uvc_vme_frame_addr(fmt, pfc_idx);
 	return 1;
 }
 
-/* Non-blocking take for the pipeline: 1 if the prefetched frame is already in RAM. */
-static int prefetch_try_take(const void **src, int *fmt, int *stride)
+/* Non-blocking take for the pipeline: 1 if the next frame is already in eDRAM. */
+static int prefetch_try_take(u32 *ed, int *fmt)
 {
-	u32 bits = 0;
-
-	if (!pfc.kicked)
-		return 0;
-	if (sceKernelPollEventFlag(pfc.evf, PFC_EV_DONE, PSP_EVENT_WAITOR, &bits) < 0)
+	if (!pfc.kicked || !uvc_vme_frame_done())
 		return 0;
 	pfc.kicked = 0;
-	if (!pfc.ok)
-		return 0;
 	pfc_idx ^= 1;
-	*src = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
 	*fmt = pfc.fmt;
-	*stride = pfc.stride;
+	*ed = uvc_vme_frame_addr(pfc.fmt, pfc_idx);
 	return 1;
 }
-#else
-static int prefetch_try_take(const void **src, int *fmt, int *stride) { (void)src; (void)fmt; (void)stride; return 0; }
-static void prefetch_start(void) {}
-static void prefetch_stop(void) {}
-static void prefetch_kick(void) {}
-static int prefetch_take(int fmt, int stride, const void **src) { (void)fmt; (void)stride; (void)src; return 0; }
-#endif
 
-static int vme_stage_copy_begin(const void *fb, int stride_px, int fmt)
+/* Synchronous copy of the frame on screen into the current half (first frame, or after a format change). */
+static int vme_frame_copy_sync(const void *fb, int stride, int fmt, u32 *ed)
 {
-	unsigned char *stg = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
-	unsigned int row_bytes = (unsigned int)stride_px * (fmt == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u);
-
-	if (!vme_stage || row_bytes * UVC_FRAME_H > VME_STAGE_MAX)
+	if (uvc_vme_frame_kick((const void *)((uintptr_t)fb & 0x1fffffffu), stride, fmt, pfc_idx) < 0)
 		return -1;
-	vcp.chunk_bytes = row_bytes * UVC_CHUNK_ROWS;
-	vcp.sphys = (u32)(uintptr_t)fb & 0x1fffffffu;
-	vcp.dphys = (u32)(uintptr_t)stg & 0x1fffffffu;
-	vcp.next = 0;
-	return 0;
-}
-
-/* Copies chunks until n are done and tells the ME. On failure the ME is released (garbage) and
- * the caller falls back to the CPU. */
-static int vme_stage_copy_upto(int n)
-{
-	static int logged;
-	PF_T(pf_c);
-
-	if (n > UVC_FRAME_CHUNKS)
-		n = UVC_FRAME_CHUNKS;
-	/* One DMA call for everything still missing (a whole frame in the ungated path): 17 separate
-	 * calls cost ~25 ms per frame in the 00:27 log, the old single-call copy ~12 ms. */
-	while (vcp.next < n) {
-		u32 off = (u32)vcp.next * vcp.chunk_bytes;
-		int cnt = n - vcp.next;
-		int ret = sceDmacMemcpy((void *)(0xA0000000u | (vcp.dphys + off)),
-					(const void *)(0xA0000000u | (vcp.sphys + off)), vcp.chunk_bytes * (u32)cnt);
-
-		if (ret < 0) {
-			if (!logged) {
-				LOG("vme: sceDmacMemcpy failed: 0x%08X (chunk %d)\n", ret, vcp.next);
-				logged = 1;
-			}
-			uvc_vme_set_copied(0xffffu);
-			return ret;
-		}
-		vcp.next += cnt;
-	}
-	uvc_vme_set_copied((unsigned int)vcp.next);
-	PF_ADD(copy, pf_c);
+	if (uvc_vme_frame_wait(300000) < 0)
+		return -1;
+	*ed = uvc_vme_frame_addr(fmt, pfc_idx);
 	return 0;
 }
 #endif
@@ -2412,22 +2264,8 @@ static int vq_wait_set(int set)
 }
 #endif
 
-/* UVC_OVERLAP=1: copy VRAM->RAM in chunks while the ME converts (gated by MB_COPIED).
- * UVC_OVERLAP=0: copy the whole frame first, then start the ME ungated (A/B for the 00:19 log, where
- * the overlap did not lower CSC). */
-#ifndef UVC_OVERLAP
-#define UVC_OVERLAP 0
-#endif
-
-/* The one-shot VME VRAM-read probe: off by default. In the 00:32 log the VRAM mirror at +2 MB hung the
- * ME's DMA (stage 0x201) and the plugin fell back to the CPU converter for the whole session. */
-#ifndef UVC_VRAM_PROBE
-#define UVC_VRAM_PROBE 0
-#endif
-
 #if UVC_VME
-static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, int fbfmt, int gated,
-					   int prefetched, int prefetch_ok, int pending,
+static int convert_and_send_frame_yuy2_vme(int fid, u32 edaddr, int fbfmt, int pending,
 					   unsigned int *csc_us, unsigned int *send_us)
 {
 	unsigned char *slots = vme_set_base(vpipe.set);
@@ -2469,37 +2307,24 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 		h[2] = 0;
 	}
 
-#if !UVC_OVERLAP
-	if (!pending && gated && !prefetched && vme_stage_copy_upto(UVC_FRAME_CHUNKS) < 0)
-		return UVC_ERR_VME;
-	gated = 0;	/* frame is in RAM already: the ME never waits */
-#endif
 	if (!pending) {
-		uvc_vme_start(fbaddr, fbstride, fbfmt, slots, UVC_FRAME_STRIDE, gated);
-		if (prefetch_ok)
-			prefetch_kick();
+		uvc_vme_start(edaddr, fbfmt, slots, UVC_FRAME_STRIDE);
+		prefetch_kick();
 	}
 #if UVC_DEBUG
 	{
 		static unsigned int smp_n;
 
 		/* one frame in 90 is sampled (the host spins during it, so that frame is late) */
-		if (!pending && !gated && (++smp_n % 90) == 15)
+		if (!pending && (++smp_n % 90) == 15)
 			uvc_vme_sample();
 	}
 #endif
 	PF_ADD(hdr, pf_h);
-	if (gated && vme_stage_copy_upto(2) < 0)
-		return UVC_ERR_VME;
-
 	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
 		struct UsbbdDeviceRequest *r = &vq_req[vb + chunk];
 		PF_T(pf_w);
 
-		if (gated && vme_stage_copy_upto(chunk + 3) < 0) {
-			vq_abort(nsub);
-			return UVC_ERR_VME;
-		}
 		if (!me_done && uvc_vme_wait_tiles((unsigned int)(chunk + 1) * (UVC_CHUNK_ROWS / 2), VME_TIMEOUT_US) < 0) {
 			vq_abort(nsub);
 			return UVC_ERR_VME;
@@ -2523,9 +2348,9 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 		 * without waiting for this frame to finish: the ME chains into it by itself. The prefetch copy
 		 * of the frame after that goes into the buffer this frame's ME run is still reading, so it is only
 		 * kicked once the ME has finished this one. */
-		if (!finished && prefetch_ok && !vpipe.pending && !gated && (chunk >= 1 || me_done)) {
-			const void *nsrc = NULL;
-			int nfmt = 0, nstride = 0;
+		if (!finished && !vpipe.pending && (chunk >= 1 || me_done)) {
+			u32 ned = 0;
+			int nfmt = 0;
 			int nset = vpipe.set ^ 1;
 			unsigned char *nslots = vme_set_base(nset);
 
@@ -2536,7 +2361,7 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 					return ret < 0 ? ret : 0;
 				}
 			}
-			if (vq_set_idle(nset) && prefetch_try_take(&nsrc, &nfmt, &nstride)) {
+			if (vq_set_idle(nset) && prefetch_try_take(&ned, &nfmt)) {
 				volatile u32 *hh = (volatile u32 *)(0xA0000000u | ((uintptr_t)nslots & 0x1fffffffu));
 				u32 fl = UVC_STREAM_EOH | UVC_STREAM_EOF;
 
@@ -2545,7 +2370,7 @@ static int convert_and_send_frame_yuy2_vme(int fid, void *fbaddr, int fbstride, 
 				hh[0] = UVC_PAYLOAD_HEADER_SIZE | (fl << 8);
 				hh[1] = 0;
 				hh[2] = 0;
-				uvc_vme_arm(nsrc, nstride, nfmt, nslots, UVC_FRAME_STRIDE);
+				uvc_vme_arm(ned, nfmt, nslots, UVC_FRAME_STRIDE);
 				vpipe.set = nset;
 				vpipe.pending = 1;
 				kick_after = 1;
@@ -2667,7 +2492,7 @@ static int send_frame(struct stream_stats *stats)
 			/* the previous send_frame already started the ME on this frame */
 			vpipe.pending = 0;
 			uvc_vme_advance();
-			ret = convert_and_send_frame_yuy2_vme(fid, NULL, 0, 0, 0, 0, 1, 1, &csc_us, &send_us);
+			ret = convert_and_send_frame_yuy2_vme(fid, 0, 0, 1, &csc_us, &send_us);
 			if (ret != UVC_ERR_VME) {
 				note_convert_path(1);
 				break;
@@ -2677,50 +2502,17 @@ static int send_frame(struct stream_stats *stats)
 		}
 		if (vme_ok) {
 			u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
-			int vram = phys >= 0x04000000u && phys < 0x04200000u;
-			int fmt_ok = fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_565 ||
-				     fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_5551 ||
-				     (fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 &&
-				      fbstride == 512);
-			const void *vsrc = fbaddr;
+			int fmt_ok = vme_frame_geom_ok(phys, fbpixelformat, fbstride);
+			u32 ed = 0;
 
-			int gated = 0;
-
-			int prefetched = 0, prefetch_ok = 0;
-
-			if (fmt_ok && vram) {
-				if (prefetch_take(fbpixelformat, fbstride, &vsrc)) {
-					prefetched = 1;
-					gated = 1;
-					prefetch_ok = 1;
-				} else if (vme_stage_copy_begin(fbaddr, fbstride, fbpixelformat) == 0) {
-					vsrc = vme_stage + (size_t)pfc_idx * VME_STAGE_MAX;
-					gated = 1;
-					prefetch_ok = 1;
-				} else {
-					fmt_ok = 0;
-				}
-			} else if (phys < 0x08000000u) {
+			if (fmt_ok && !prefetch_take(fbpixelformat, fbstride, &ed) &&
+				vme_frame_copy_sync(fbaddr, fbstride, fbpixelformat, &ed) < 0) {
+				vme_ok = 0;
 				fmt_ok = 0;
+				LOG("VME frame transfer failed, converting on the CPU from now on\n");
 			}
-#if UVC_DEBUG
-			{
-				static int probed;
-
-				if (UVC_VRAM_PROBE && fmt_ok && vram && !probed) {
-					unsigned int bpp = fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 ? 4u : 2u;
-
-					probed = 1;
-					if (uvc_vme_probe((const void *)((unsigned char *)fbaddr + 136u * (unsigned int)fbstride * bpp)) < 0) {
-						vme_ok = 0;
-						fmt_ok = 0;
-					}
-				}
-			}
-#endif
 			if (fmt_ok) {
-				ret = convert_and_send_frame_yuy2_vme(fid, (void *)vsrc, fbstride, fbpixelformat, gated,
-								      prefetched, prefetch_ok, 0, &csc_us, &send_us);
+				ret = convert_and_send_frame_yuy2_vme(fid, ed, fbpixelformat, 0, &csc_us, &send_us);
 				if (ret != UVC_ERR_VME) {
 					note_convert_path(1);
 					break;
@@ -2811,7 +2603,6 @@ static void uvc_teardown(struct uvc_state *st)
 		uvc_vme_shutdown();
 		vme_ok = 0;
 		vme_slots_free();
-		vme_stage_free();
 	}
 #endif
 	if (st->tx_buf_allocated)
@@ -2921,8 +2712,6 @@ static int uvc_run(struct uvc_state *st)
 #if UVC_VME
 	if (vme_slots_alloc() == 0) {
 		int vret;
-
-		vme_stage_alloc();
 
 		LOGNOW("uvc_run: vme slots at %p, starting the ME\n", vme_slots);
 		vret = uvc_vme_init();

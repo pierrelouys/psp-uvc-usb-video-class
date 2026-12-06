@@ -12,7 +12,7 @@ TARGET ?= uvc_debug
 else
 TARGET ?= uvc
 endif
-OBJS    = src/main.o src/format_conversion.o src/audio.o stubs/sceDmacplus_driver.o stubs/sceDmac.o stubs/LoadCoreForKernel.o
+OBJS    = src/main.o src/format_conversion.o src/audio.o stubs/sceDmacplus_driver.o stubs/LoadCoreForKernel.o
 ifeq ($(UVC_DEBUG),1)
 OBJS   += src/log.o
 endif
@@ -96,13 +96,7 @@ CFLAGS  += -DUVC_VME_SKIP_RESET=$(UVC_VME_SKIP_RESET)
 # Bisect switch: make UVC_VME_RESET_HALT=1 resets the ME but makes it halt at once (no handler runs); CPU converter is used.
 UVC_VME_RESET_HALT ?= 0
 CFLAGS  += -DUVC_VME_RESET_HALT=$(UVC_VME_RESET_HALT)
-# Parity mask uploaded once per frame (1) or once per tile (0)
-UVC_VME_MASK_ONCE ?= 1
-CFLAGS  += -DUVC_VME_MASK_ONCE=$(UVC_VME_MASK_ONCE)
-# Copy the next frame VRAM->RAM in a helper thread while the current one converts/sends
-UVC_PREFETCH ?= 1
-CFLAGS  += -DUVC_PREFETCH=$(UVC_PREFETCH)
-# Start the ME on the next frame as soon as it finishes the current one (needs UVC_PREFETCH=1)
+# Start the ME on the next frame as soon as it finishes the current one
 UVC_PIPELINE ?= 1
 CFLAGS  += -DUVC_PIPELINE=$(UVC_PIPELINE)
 ASFLAGS  = $(CFLAGS)

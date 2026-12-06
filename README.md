@@ -73,16 +73,28 @@ an audio input ("line in") in OBS, mpv, ffmpeg, etc. No driver is needed.
 
 ## Colour conversion on the VME (experimental)
 
-RGB565 frames are converted to YUY2 by the Media Engine's Virtual Mobile Engine instead of the main
-CPU, so a busy game no longer competes with the conversion (and the USB interrupt load it caused
-for the audio timer). `src/vme.vmeg.c` holds the VME kernel and the ME loop; `vme2/` is the vmegc
-compiler and the ME/VME support sources of Th6uD1nk's vme2-next-level and mcidclan's me-core-mapper (MIT),
-with the user-mode PRX bridge replaced by a kernel-mode init.
+RGB565, RGB5551 and RGBA8888 frames are converted to YUY2 by the Media Engine's Virtual Mobile Engine
+instead of the main CPU. `src/vme.vmeg.c` holds the VME kernel, the ME loop and the frame transfer;
+`vme2/` is the vmegc compiler and the ME/VME support sources of Th6uD1nk's vme2-next-level and
+mcidclan's me-core-mapper (MIT), with the user-mode PRX bridge replaced by a kernel-mode init.
 
-* The ME writes straight into the USB chunk slots; the CPU only posts the framebuffer address,
-  sleeps until the ME is done, and submits the chunks.
+* **No CPU copy.** The DMACPlus Sc2Me channel (0xBC800180) copies the displayed frame straight into the
+  ME's eDRAM with one linked transfer per row (480 visible pixels, rows packed), as in mcidclan's
+  `me-dmacplus-sc2me` sample. The CPU only writes the list; the hardware walks it.
+* **VME fed from eDRAM.** The ME's DMAC reads the frame from eDRAM (about 9 ns/word against 15 from RAM
+  in the `vme-primary-dmac` bench) and the ME core never reads RAM.
+* **Three stages in parallel.** Two frames live in eDRAM (16-bit: 0x110000 / 0x190000, 8888: 0x010000 /
+  0x090000): the DMACPlus fills one while the VME converts the other, and USB sends the frame before.
+* **Maximum-size runs, one DMA in and one out each.** The frame is packed in eDRAM and the output is one
+  contiguous stream in the USB slots, so the ME no longer works in 2-row tiles: it converts runs of 1024
+  pixels, the most a vmegc pipeline kernel takes (flow count 1023). A frame is 127 runs plus one of 512
+  instead of 136 tiles of 960, each with a single input DMA and a single output DMA; the parity mask is
+  uploaded once per frame. Progress is still published per 2 rows for the 16-row USB chunks.
+* The ME writes straight into the USB chunk slots; the CPU only posts the eDRAM address, sleeps until the
+  ME is done, and submits the chunks.
 * Chroma is taken per pixel (U on even pixels, V on odd ones), not averaged.
-* Other pixel formats, and any ME failure or timeout (60 ms), use the CPU converter; the log says so.
+* RGBA4444 frames use the CPU converter, as does any ME or DMACPlus failure or timeout (60 ms); the log
+  says so.
 * Games that use the ME themselves (audio codecs), and suspend/resume (the ME is reset), will
   take the plugin to the CPU converter.
 * Needs python3 at build time. `make UVC_VME=0` builds without it. Not run on hardware.
