@@ -2,6 +2,7 @@
 #include <string.h>
 #include <pspkernel.h>
 #include <pspdisplay.h>
+#include <psppower.h>
 #include "pspdmacplus.h"
 #include "usb.h"
 #include "usb_descriptors.h"
@@ -9,7 +10,12 @@
 #include "log.h"
 
 PSP_MODULE_INFO("UVC", PSP_MODULE_KERNEL, 1, 1);
+#if UVC_NOME
+/* the VFPU converter runs in this thread */
+PSP_MAIN_THREAD_ATTR(PSP_THREAD_ATTR_VFPU);
+#else
 PSP_MAIN_THREAD_ATTR(0);
+#endif
 /*
  * This module runs inside whatever process loads it (the XMB or a game). The
  * newlib default is to claim almost all free user memory on the first malloc,
@@ -48,7 +54,7 @@ void __libcglue_deinit(void)
 #define REBOOT_STOP_TIMEOUT_US		500000
 #define STATS_PERIOD_US			5000000
 
-#define MAX_UVC_VIDEO_FRAME_SIZE	VIDEO_FRAME_SIZE_YUY2(480, 272)
+#define MAX_UVC_VIDEO_FRAME_SIZE	VIDEO_FRAME_SIZE(480, 272)
 
 #define UVC_PAYLOAD_HEADER_SIZE		12
 #define UVC_PAYLOAD_SIZE(frame_size)	(UVC_PAYLOAD_HEADER_SIZE + (frame_size))
@@ -106,6 +112,19 @@ static volatile int frame_req_transmitted;
  * of the main CPU (src/vme.vmeg.c). If the ME ever fails to answer, the CPU converter takes
  * over for good. UVC_VME=0 builds without it. Untested on hardware.
  */
+/*
+ * UVC_NOME=1: separate target (uvc_nome.prx) for games that use the ME themselves (mp3 etc.).
+ * No ME code is built or run: no vme.o, no ME reset, no Sc2Me. The frame is converted by the
+ * main CPU straight into two whole-frame slot sets and sent as ONE UVC payload through the deep
+ * transmit queue (vq_*), so conversion of frame N+1 overlaps the USB tail of frame N.
+ */
+#ifndef UVC_NOME
+#define UVC_NOME		0
+#endif
+#if UVC_NOME
+#undef UVC_VME
+#define UVC_VME			0
+#endif
 #ifndef UVC_VME
 #define UVC_VME			1
 #endif
@@ -118,11 +137,20 @@ static SceUID vme_slots_blk = -1;
 static int vme_ok;
 #endif
 
+/* NOME: send the picture upside down relative to the framebuffer (RGB32 hosts show it flipped otherwise) */
+#ifndef UVC_FLIP_V
+#define UVC_FLIP_V		1
+#endif
 #define UVC_FRAME_W		480
 #define UVC_FRAME_H		272
+/* NOME sends RGB32 (4 bytes/pixel): 8 rows keep a chunk at 15360 bytes, as before with 16 rows of YUY2 */
+#if UVC_NOME
+#define UVC_CHUNK_ROWS		8
+#else
 #define UVC_CHUNK_ROWS		16
+#endif
 #define UVC_FRAME_CHUNKS	(UVC_FRAME_H / UVC_CHUNK_ROWS)
-#define UVC_CHUNK_DATA_SIZE	(UVC_CHUNK_ROWS * UVC_FRAME_W * 2)
+#define UVC_CHUNK_DATA_SIZE	(UVC_CHUNK_ROWS * UVC_FRAME_W * UVC_VIDEO_BPP)
 #define UVC_CHUNK_SIZE		(UVC_PAYLOAD_HEADER_SIZE + UVC_CHUNK_DATA_SIZE)
 #define TX_BUF_COUNT		2
 #define TX_BUF_ALIGN		64
@@ -919,7 +947,13 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 /* Priority of the thread that converts and sends video (0 = leave it as it is).
  * A larger number is a lower priority. */
 #ifndef UVC_VIDEO_PRIORITY
-#define UVC_VIDEO_PRIORITY	0x40
+/* 0x1D: just below the audio thread (0x1C), so a 10 ms video burst can no longer starve the audio packets
+ * (7268 stalls in 14768 packets at 0x06), but still above the game's threads */
+#ifndef UVC_VIDEO_PRIORITY_OVERRIDE
+#define UVC_VIDEO_PRIORITY	0x1D
+#else
+#define UVC_VIDEO_PRIORITY	UVC_VIDEO_PRIORITY_OVERRIDE
+#endif
 #endif
 
 #ifndef UVC_AUDIO_REPEAT
@@ -1976,6 +2010,7 @@ static void video_wait_audio_quiet(void)
 static inline void video_wait_audio_quiet(void) { }
 #endif
 
+#if !UVC_NOME
 static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int fbpixelformat,
 				       unsigned int *csc_us, unsigned int *send_us)
 {
@@ -2088,6 +2123,8 @@ static int convert_and_send_frame_yuy2(int fid, void *fbaddr, int fbstride, int 
 	return ret < 0 ? ret : 0;
 }
 
+#endif /* !UVC_NOME */
+
 static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, int *stride)
 {
 	int lcdc_pixelfmt = -1;
@@ -2133,6 +2170,16 @@ static int get_display_params_lcdc(void **addr, int *pixelformat, int *width, in
 
 #define UVC_FRAME_PERIOD_US	(UVC_VBLANK_DIV * 16667u)
 
+/* NOME: time per frame spent inside the DMA copies and inside the pure red/blue swap (reset on print) */
+static unsigned int nd_dma_us, nd_swap_us;
+/* NOME in-place path: frames done in place / frames that fell back (reset on print) */
+static unsigned int nd_ip_frames, nd_ip_fb;
+/* COP0 Count cycles per phase of the real in-place loop, summed per stats period */
+static unsigned int nd_cy_load, nd_cy_alu, nd_cy_wb;
+/* direct path: flips of the display address seen while a frame was being read (followed, not dropped),
+ * frames restarted because of one before anything was sent, frames abandoned (mode change) */
+static unsigned int nd_flips, nd_restarts, nd_torn;
+
 struct stream_stats {
 	unsigned int frames;
 	unsigned int errors;
@@ -2150,7 +2197,7 @@ static void note_convert_path(int vme)
 	}
 }
 
-#if UVC_VME
+#if UVC_VME || UVC_NOME
 /*
  * Deep transmit queue. The old loop kept ONE chunk on the wire: submit, wait for its completion
  * callback, wake the thread, submit the next, so the bulk endpoint sat idle between all 17
@@ -2452,6 +2499,1011 @@ static int convert_and_send_frame_yuy2_vme(int fid, u32 edaddr, int fbfmt, int p
 }
 #endif
 
+#if UVC_NOME
+static unsigned char *nome_slots;
+static SceUID nome_slots_blk = -1;
+static int nome_set;
+
+static unsigned char *nome_set_base(int i)
+{
+	return nome_slots + (size_t)i * VME_SET_SIZE;
+}
+
+static int nome_slots_alloc(void)
+{
+	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
+	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	unsigned int i, size = 2 * VME_SET_SIZE + 64;
+
+	for (i = 0; i < 2; i++) {
+		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_nome", types[i], size, NULL);
+		unsigned char *base;
+
+		if (blk < 0) {
+			LOG("nome slots alloc (%u bytes) failed: 0x%08X\n", size, blk);
+			continue;
+		}
+		nome_slots_blk = blk;
+		base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+		memset(base, 0, 2 * VME_SET_SIZE);
+		sceKernelDcacheWritebackInvalidateRange(base, 2 * VME_SET_SIZE);
+		nome_slots = base;
+		LOG("nome slots: 2 sets x %u bytes at %p\n", (unsigned int)VME_SET_SIZE, base);
+		return 0;
+	}
+	return -1;
+}
+
+/*
+ * DMA frame grab (NOME): one sceDmacMemcpy (DMAC driver; PSP_DOCS peripheral/DMAC-Overview) per chunk
+ * copies the 8 source rows VRAM -> a 16 KB RAM buffer. The call sleeps the thread until the copy is
+ * done (the game gets the CPU), wants 16-byte aligned addresses and sizes, does not snoop the D-cache
+ * (so the buffer is invalidated afterwards), and costs ~36 us per call (34 calls per frame). The CPU then
+ * swaps red/blue from cached RAM. Flip: output chunk c is made of source chunk 33 - c, read bottom row
+ * first, so the DMA copies the 8 rows contiguously and the swap loop walks them in reverse.
+ * Only user-partition memory (16 KB). Any failure returns NULL and that chunk is read from VRAM.
+ */
+int sceDmacMemcpy(void *dst, const void *src, SceSize n);
+
+#define NDMA_MAX_STRIDE		512
+#define NDMA_BUF_BYTES		(UVC_CHUNK_ROWS * NDMA_MAX_STRIDE * 4)
+
+static SceUID nome_dma_blk = -1;
+static unsigned char *nome_stage;
+static int nome_dma_tried;
+static int nd_bad;
+
+static int nome_dma_init(void)
+{
+	unsigned int size = NDMA_BUF_BYTES + 64;
+	SceUID blk;
+	unsigned char *base;
+
+	nome_dma_tried = 1;
+	blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_ndma", PSP_SMEM_High, size, NULL);
+	if (blk < 0) {
+		LOG("nome dma alloc (%u bytes, user partition) failed: 0x%08X\n", size, (unsigned int)blk);
+		return -1;
+	}
+	nome_dma_blk = blk;
+	base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+	memset(base, 0, NDMA_BUF_BYTES);
+	sceKernelDcacheWritebackInvalidateRange(base, NDMA_BUF_BYTES);
+	nome_stage = base;
+	LOG("nome dma: buffer %p, %u bytes (sceDmacMemcpy per chunk)\n", base, (unsigned int)NDMA_BUF_BYTES);
+	return 0;
+}
+
+static void nome_dma_free(void)
+{
+	if (nome_dma_blk < 0)
+		return;
+	nome_stage = NULL;
+	sceKernelFreePartitionMemory(nome_dma_blk);
+	nome_dma_blk = -1;
+}
+
+/* Per frame: allocate on first use, reset the failure flag. 0 = DMA path usable. */
+static int nome_dma_begin(int stride_px, int bpp)
+{
+	if (!nome_dma_tried && nome_dma_init() < 0)
+		return -1;
+	if (!nome_stage || stride_px < UVC_FRAME_W || stride_px > NDMA_MAX_STRIDE)
+		return -1;
+	(void)bpp;
+	nd_bad = 0;
+	return 0;
+}
+
+/* Copies the source rows of output chunk c into the buffer; returns the buffer (row 0 = first source row
+ * of the copied block) or NULL. The time spent in here is added to nd_dma_us. */
+static const unsigned char *nome_dma_fetch(const void *fb, int stride_px, int bpp, int chunk)
+{
+	unsigned int t0 = sceKernelGetSystemTimeLow();
+	u32 sb = (u32)stride_px * bpp, size = UVC_CHUNK_ROWS * sb;
+#if UVC_FLIP_V
+	int sc = UVC_FRAME_CHUNKS - 1 - chunk;
+#else
+	int sc = chunk;
+#endif
+	u32 src = ((u32)fb & 0x1fffffffu) + (u32)sc * size;
+	int ret;
+
+	if (nd_bad || (src & 15u) || (size & 63u))
+		return NULL;
+	ret = sceDmacMemcpy(nome_stage, (const void *)src, size);
+	if (ret < 0) {
+		LOG("nome dma: sceDmacMemcpy failed 0x%08X (chunk %d)\n", (unsigned int)ret, chunk);
+		nd_bad = 1;
+		return NULL;
+	}
+	sceKernelDcacheInvalidateRange(nome_stage, size);
+	nd_dma_us += sceKernelGetSystemTimeLow() - t0;
+	return nome_stage;
+}
+
+#if UVC_NOME_INPLACE
+static void nip_free(void);
+#endif
+
+static void nome_slots_free(void)
+{
+	nome_dma_free();
+#if UVC_NOME_INPLACE
+	nip_free();
+#endif
+	if (nome_slots_blk >= 0)
+		sceKernelFreePartitionMemory(nome_slots_blk);
+	nome_slots_blk = -1;
+	nome_slots = NULL;
+}
+
+#ifndef UVC_CPU_MHZ
+#define UVC_CPU_MHZ	333
+#endif
+#ifndef UVC_BUS_MHZ
+#define UVC_BUS_MHZ	166
+#endif
+/* Forces the clocks (a game may lower them after the plugin loaded); called every 256 frames. */
+static int nome_clock_cpu, nome_clock_bus;
+static void nome_clock_apply(void)
+{
+	int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
+
+	if (cpu < UVC_CPU_MHZ || bus < UVC_BUS_MHZ) {
+		int r = scePowerSetClockFrequency(UVC_CPU_MHZ, UVC_CPU_MHZ, UVC_BUS_MHZ);
+
+		LOG("clock: cpu %d bus %d MHz -> set %d/%d: 0x%08X, now cpu %d bus %d\n", cpu, bus, UVC_CPU_MHZ,
+		    UVC_BUS_MHZ, (unsigned int)r, scePowerGetCpuClockFrequencyInt(), scePowerGetBusClockFrequencyInt());
+		cpu = scePowerGetCpuClockFrequencyInt();
+		bus = scePowerGetBusClockFrequencyInt();
+	}
+	nome_clock_cpu = cpu;
+	nome_clock_bus = bus;
+}
+
+#ifndef UVC_NOME_INPLACE
+#define UVC_NOME_INPLACE	1
+#endif
+#ifndef UVC_NOME_DIRECT
+#define UVC_NOME_DIRECT	1
+#endif
+#if UVC_NOME_INPLACE
+/*
+ * In-place path (NOME, 8888 frames that sit in VRAM). Memory traffic is what costs, not the ALU:
+ * a cached CPU copy reads each source line, reads each destination line before writing it (store
+ * miss) and writes it back. Here the DMACPlus Sc2Sc channel (0xBC8001C0, sample
+ * me-dmacplus-drawing-transfer) copies the rows VRAM -> the USB slot itself, 16 bytes wide, one
+ * linked item per row, flip included (row r of the output comes from source row H-1-r). The CPU only
+ * swaps red/blue IN PLACE, a 64-byte line at a time: one read miss and one write-back per line, no
+ * second buffer, no destination read.
+ *
+ * Layout: the DMA puts pixel j at word 4 + j (byte 16: 16-byte aligned, so the 16-byte width can be
+ * used); the output pixel j must sit at word 3 + j (byte 12, behind the 12-byte UVC header). So the
+ * loop is W[i-1] = swap(W[i]): the store is always one word behind the load and never overwrites an
+ * unread word. A line's first store lands in the previous line, so a line is written back
+ * (cache 0x1B, hit write-back-invalidate) after the next line has been processed. Lines are only
+ * read once all their DMA bytes are in (chunk c is complete up to byte 16 + 15360 (c + 1), so lines
+ * < 240 (c + 1)). The DMA of chunk c + 1 runs while the CPU swaps chunk c.
+ * Request r (bytes [15360 r, 15360 (r + 1))) is final once line 240 (r + 1) is done, one chunk later.
+ * Every line is written back and invalidated, so no line of the set is cached at the next frame; if
+ * a CPU-converted frame was written into the set meanwhile, the set is flushed first.
+ * Failure (channel busy/timeout): before any request was sent the frame falls back to the old path;
+ * after that it is dropped. Three failures disable the path. Not run on hardware.
+ */
+#define NIP_CH			0xBC8001C0u	/* src, dst, next, ctrl, status */
+#define NIP_PRE			16u
+#define NIP_ITEM_STRIDE		32u
+#define NIP_TIMEOUT_US		20000u
+#define NIP_LINE_WORDS		16u
+#define NIP_CHUNK_LINES		(UVC_CHUNK_DATA_SIZE / 64)
+#define NIP_STREAM_WORDS	(UVC_FRAME_W * UVC_FRAME_H)
+#define NIP_LAST_IN		(4u + NIP_STREAM_WORDS - 1u)
+#define NIP_LINES		((NIP_LAST_IN / NIP_LINE_WORDS) + 1u)
+#define NIP_CTRL(size)		((1U << 31) | (1U << 27) | (1U << 26) | (4U << 21) | (4U << 18) | (1U << 15) | (1U << 12) | (size))
+#define NIP_DONE		0
+#define NIP_FALLBACK		1
+#define NIP_DROPPED		2
+#if UVC_DEBUG
+#define NIP_NOW()		sceKernelGetSystemTimeLow()
+#else
+#define NIP_NOW()		0u
+#endif
+_Static_assert((UVC_CHUNK_DATA_SIZE % 64) == 0, "chunk must be whole cache lines");
+_Static_assert((UVC_FRAME_W * 4) % 16 == 0, "row must be a multiple of the DMA width");
+
+static SceUID nip_blk = -1;
+static volatile u32 *nip_items;
+static u32 nip_items_phys;
+static int nip_state;		/* 0 untried, 1 ready, -1 off */
+static int nip_fail;
+static int nip_clean[2];	/* set has no cached lines */
+
+#define NIP_REG(i)	(*(volatile u32 *)(NIP_CH + (i) * 4u))
+
+static int nip_init(void)
+{
+	unsigned int size = UVC_CHUNK_ROWS * NIP_ITEM_STRIDE + 64;
+	SceUID blk;
+	unsigned char *base;
+
+	nip_state = -1;
+	blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_nip", PSP_SMEM_High, size, NULL);
+	if (blk < 0) {
+		LOG("nome in-place: alloc (%u bytes, user partition) failed: 0x%08X\n", size, (unsigned int)blk);
+		return -1;
+	}
+	nip_blk = blk;
+	base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+	memset(base, 0, UVC_CHUNK_ROWS * NIP_ITEM_STRIDE);
+	sceKernelDcacheWritebackInvalidateRange(base, UVC_CHUNK_ROWS * NIP_ITEM_STRIDE);
+	nip_items_phys = (u32)(uintptr_t)base & 0x1fffffffu;
+	nip_items = (volatile u32 *)(0xA0000000u | nip_items_phys);
+	nip_state = 1;
+	LOG("nome in-place: DMACPlus Sc2Sc items at 0x%08X, %u items per chunk\n", (unsigned int)nip_items_phys, (unsigned int)UVC_CHUNK_ROWS);
+	return 0;
+}
+
+static void nip_free(void)
+{
+	if (nip_blk >= 0)
+		sceKernelFreePartitionMemory(nip_blk);
+	nip_blk = -1;
+	nip_items = NULL;
+	nip_state = 0;
+}
+
+static int nip_wait_idle(void)
+{
+	unsigned int t0;
+
+	if (!NIP_REG(4))
+		return 0;
+	t0 = sceKernelGetSystemTimeLow();
+	while (NIP_REG(4)) {
+		if ((unsigned int)(sceKernelGetSystemTimeLow() - t0) > NIP_TIMEOUT_US)
+			return -1;
+	}
+	return 0;
+}
+
+static void nip_kick(u32 fbphys, int stride_px, u32 dphys, int chunk)
+{
+	u32 ctrl = NIP_CTRL(UVC_FRAME_W * 4 / 16);
+	int k;
+
+	for (k = 0; k < UVC_CHUNK_ROWS; k++) {
+		int row = chunk * UVC_CHUNK_ROWS + k;
+#if UVC_FLIP_V
+		int s = UVC_FRAME_H - 1 - row;
+#else
+		int s = row;
+#endif
+		volatile u32 *p = nip_items + k * (NIP_ITEM_STRIDE / 4);
+
+		p[0] = fbphys + (u32)s * (u32)stride_px * 4u;
+		p[1] = dphys + NIP_PRE + (u32)row * (UVC_FRAME_W * 4u);
+		p[2] = k + 1 < UVC_CHUNK_ROWS ? nip_items_phys + (u32)(k + 1) * NIP_ITEM_STRIDE : 0;
+		p[3] = ctrl;
+		p[4] = 1;
+	}
+	__asm__ volatile("sync" ::: "memory");
+	NIP_REG(0) = nip_items[0];
+	NIP_REG(1) = nip_items[1];
+	NIP_REG(2) = nip_items[2];
+	NIP_REG(3) = nip_items[3];
+	NIP_REG(4) = nip_items[4];
+	__asm__ volatile("sync" ::: "memory");
+}
+
+/* 0xAABBGGRR -> 0xFFRRGGBB. wsbw is its own asm so the compiler can schedule the eight-word groups
+ * (loads first, then wsbw/rotr/or, then stores) instead of running each word's chain back to back;
+ * the isolated benchmark showed ~9.5 cycles per word for the old chained form, ~5 are possible. */
+static inline u32 nip_wsbw(u32 x)
+{
+	u32 t;
+
+	__asm__("wsbw %0, %1" : "=r"(t) : "r"(x));
+	return t;
+}
+
+static inline u32 nip_rotr8(u32 x)
+{
+	u32 t;
+
+	__asm__("rotr %0, %1, 8" : "=r"(t) : "r"(x));
+	return t;
+}
+
+static inline u32 nip_sw(u32 x)
+{
+	return nip_rotr8(nip_wsbw(x)) | 0xFF000000u;
+}
+
+#if UVC_DEBUG
+/* COP0 Count read; the per-phase sums nd_cy_* are declared with the other nd_ counters */
+static inline unsigned int nip_cnt(void)
+{
+	unsigned int c;
+
+	__asm__ volatile("mfc0 %0, $9" : "=r"(c) : : "memory");
+	return c;
+}
+#endif
+
+static inline void nip_wbinv(const void *p)
+{
+	__asm__ volatile("cache 0x1b, 0(%0)" : : "r"(p) : "memory");
+}
+
+static inline void nip_line(u32 *w, unsigned int L)
+{
+	unsigned int i = L * NIP_LINE_WORDS, e = i + NIP_LINE_WORDS - 1;
+
+	if (i >= 4 && e <= NIP_LAST_IN) {
+		const u32 *s = w + i;
+		u32 *d = w + i - 1;
+		int j;
+#if UVC_DEBUG
+		unsigned int c0 = nip_cnt(), c1 = c0, c2;
+#endif
+
+		for (j = 0; j < 16; j += 8) {
+			u32 a0 = s[j], a1 = s[j + 1], a2 = s[j + 2], a3 = s[j + 3];
+			u32 a4 = s[j + 4], a5 = s[j + 5], a6 = s[j + 6], a7 = s[j + 7];
+#if UVC_DEBUG
+			if (j == 0)
+				c1 = nip_cnt();
+#endif
+			a0 = nip_wsbw(a0); a1 = nip_wsbw(a1); a2 = nip_wsbw(a2); a3 = nip_wsbw(a3);
+			a4 = nip_wsbw(a4); a5 = nip_wsbw(a5); a6 = nip_wsbw(a6); a7 = nip_wsbw(a7);
+			d[j] = nip_rotr8(a0) | 0xFF000000u;
+			d[j + 1] = nip_rotr8(a1) | 0xFF000000u;
+			d[j + 2] = nip_rotr8(a2) | 0xFF000000u;
+			d[j + 3] = nip_rotr8(a3) | 0xFF000000u;
+			d[j + 4] = nip_rotr8(a4) | 0xFF000000u;
+			d[j + 5] = nip_rotr8(a5) | 0xFF000000u;
+			d[j + 6] = nip_rotr8(a6) | 0xFF000000u;
+			d[j + 7] = nip_rotr8(a7) | 0xFF000000u;
+		}
+#if UVC_DEBUG
+		c2 = nip_cnt();
+		if (L)
+			nip_wbinv(w + (L - 1) * NIP_LINE_WORDS);
+		nd_cy_load += c1 - c0;	/* first 8 loads: includes the line's read miss */
+		nd_cy_alu += c2 - c1;	/* the rest: second 8 loads, all wsbw/rotr/or, all stores */
+		nd_cy_wb += nip_cnt() - c2;
+		return;
+#endif
+	} else {
+		if (i < 4)
+			i = 4;
+		if (e > NIP_LAST_IN)
+			e = NIP_LAST_IN;
+		for (; i <= e; i++)
+			w[i - 1] = nip_sw(w[i]);
+	}
+	if (L)
+		nip_wbinv(w + (L - 1) * NIP_LINE_WORDS);
+}
+
+static int nip_eligible(const void *fb, int stride_px)
+{
+	u32 phys = (u32)(uintptr_t)fb & 0x1fffffffu;
+
+	if (nip_state < 0)
+		return 0;
+	if (nip_state == 0 && nip_init() < 0)
+		return 0;
+	return phys >= 0x04000000u && phys < 0x04200000u && !(phys & 15u) &&
+	       stride_px >= UVC_FRAME_W && stride_px <= 1024 && !(stride_px & 3);
+}
+
+static int nip_fail_frame(unsigned char *slots, int nsub, const char *what)
+{
+	LOG("nome in-place: %s (frame %s)\n", what, nsub ? "dropped" : "converted on the CPU");
+	NIP_REG(4) = 0;
+	__asm__ volatile("sync" ::: "memory");
+	sceKernelDcacheWritebackInvalidateRange(slots, VME_SET_SIZE);
+	if (++nip_fail >= 3 || NIP_REG(4)) {
+		nip_state = -1;
+		LOG("nome in-place: switched off\n");
+	}
+	if (nsub) {
+		vq_abort(nsub);
+		return NIP_DROPPED;
+	}
+	return NIP_FALLBACK;
+}
+
+#if UVC_NOME_INPLACE && UVC_DEBUG
+/*
+ * One-off micro-benchmarks on the idle slot set (no DMA, no USB on it), each over the same 130560 words
+ * as a frame, to say what the 21 ms swap is made of. Printed once as "nome bench".
+ */
+static void nip_bench(const void *fb, int stride, unsigned char *buf, u32 fbphys, u32 dphys)
+{
+	u32 *w = (u32 *)buf;
+	unsigned int n = NIP_STREAM_WORDS, i, p, L;
+	unsigned int t_alu, t_rd, t_wr, t_wrflush, t_swap, t_noline, t_flush2, t_vram, t_dma;
+	unsigned int t0;
+	u32 acc = 0;
+	volatile u32 sink;
+	const u32 *v = (const u32 *)(((u32)(uintptr_t)fb & 0x1fffffffu) | 0x80000000u);
+	int c;
+
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	/* 1: byte swap on 16 KB that stays in the cache: pure ALU + load/store hits */
+	t0 = sceKernelGetSystemTimeLow();
+	for (p = 0; p < 32; p++)
+		for (i = 0; i < 4096; i++)
+			w[i] = nip_sw(w[i]);
+	t_alu = sceKernelGetSystemTimeLow() - t0;
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	/* 2: read 522 KB cold (one miss per line) */
+	t0 = sceKernelGetSystemTimeLow();
+	for (i = 0; i < n; i++)
+		acc += w[i];
+	t_rd = sceKernelGetSystemTimeLow() - t0;
+	sink = acc;
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	/* 3: write 522 KB cold (store miss reads the line), then the flush of the dirty lines */
+	t0 = sceKernelGetSystemTimeLow();
+	for (i = 0; i < n; i++)
+		w[i] = i;
+	t_wr = sceKernelGetSystemTimeLow() - t0;
+	t0 = sceKernelGetSystemTimeLow();
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	t_wrflush = sceKernelGetSystemTimeLow() - t0;
+	/* 4: the real in-place loop, cold lines, per-line cache 0x1B */
+	t0 = sceKernelGetSystemTimeLow();
+	for (L = 0; L < NIP_LINES; L++)
+		nip_line(w, L);
+	nip_wbinv(w + (NIP_LINES - 1) * NIP_LINE_WORDS);
+	t_swap = sceKernelGetSystemTimeLow() - t0;
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	/* 5: the same swap without the per-line cache op, one range flush at the end */
+	t0 = sceKernelGetSystemTimeLow();
+	for (i = 4; i <= NIP_LAST_IN; i++)
+		w[i - 1] = nip_sw(w[i]);
+	t_noline = sceKernelGetSystemTimeLow() - t0;
+	t0 = sceKernelGetSystemTimeLow();
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	t_flush2 = sceKernelGetSystemTimeLow() - t0;
+	/* 6: read the framebuffer in VRAM through the cache (480 words per row) */
+	t0 = sceKernelGetSystemTimeLow();
+	for (i = 0; i < UVC_FRAME_H; i++) {
+		const u32 *r = v + (size_t)i * stride;
+		unsigned int j;
+
+		for (j = 0; j < UVC_FRAME_W; j++)
+			acc += r[j];
+	}
+	t_vram = sceKernelGetSystemTimeLow() - t0;
+	sink = acc;
+	(void)sink;
+	/* 7: the whole frame DMA, chunk after chunk, CPU idle in a poll */
+	t0 = sceKernelGetSystemTimeLow();
+	for (c = 0; c < UVC_FRAME_CHUNKS; c++) {
+		nip_kick(fbphys, stride, dphys, c);
+		if (nip_wait_idle() < 0)
+			break;
+	}
+	t_dma = sceKernelGetSystemTimeLow() - t0;
+	sceKernelDcacheWritebackInvalidateRange(buf, VME_SET_SIZE);
+	LOG("nome bench (cpu %d MHz, bus %d MHz, us per 130560 words): ALU-only(in cache) %u | read cold %u | write cold %u + flush %u | "
+	    "in-place loop %u | plain swap %u + flush %u | VRAM read %u | DMA only %u\n",
+	    nome_clock_cpu, nome_clock_bus, t_alu, t_rd, t_wr, t_wrflush, t_swap, t_noline, t_flush2, t_vram, t_dma);
+}
+#endif
+
+static int nome_inplace_frame(int set, unsigned char *slots, u32 hdr0, const void *fbaddr, int stride,
+			      unsigned int *csc_us, unsigned int *send_us)
+{
+	u32 fbphys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
+	u32 dphys = (u32)(uintptr_t)slots & 0x1fffffffu;
+	u32 *w = (u32 *)slots;
+	int vb = set * UVC_FRAME_CHUNKS;
+	int c, sent = 0, nsub = 0, ret;
+	unsigned int L = 0;
+	volatile u32 *uh = (volatile u32 *)(0xA0000000u | dphys);
+
+#if UVC_DEBUG
+	{
+		static int bench_done;
+
+		if (!bench_done && !vq_tail[set ^ 1]) {
+			bench_done = 1;
+			nip_wait_idle();
+			nip_bench(fbaddr, stride, nome_set_base(set ^ 1), fbphys, (u32)(uintptr_t)nome_set_base(set ^ 1) & 0x1fffffffu);
+			nip_clean[set ^ 1] = 0;
+		}
+	}
+#endif
+	if (nip_wait_idle() < 0) {
+		LOG("nome in-place: channel status 0x%08X src 0x%08X dst 0x%08X ctrl 0x%08X\n", (unsigned int)NIP_REG(4),
+		    (unsigned int)NIP_REG(0), (unsigned int)NIP_REG(1), (unsigned int)NIP_REG(3));
+		return nip_fail_frame(slots, 0, "channel busy");
+	}
+	if (!nip_clean[set])
+		sceKernelDcacheWritebackInvalidateRange(slots, VME_SET_SIZE);
+	nip_clean[set] = 0;
+	nip_wbinv(slots);
+	uh[0] = hdr0;	/* header straight to RAM; the cached line only ever holds a fetched copy */
+	uh[1] = 0;
+	uh[2] = 0;
+	__asm__ volatile("sync" ::: "memory");
+	nip_kick(fbphys, stride, dphys, 0);
+
+	for (c = 0; c < UVC_FRAME_CHUNKS; c++) {
+		unsigned int lim, tw = NIP_NOW(), tw0 = tw, ts;
+		int fin;
+
+		if (nip_wait_idle() < 0)
+			return nip_fail_frame(slots, nsub, "DMA timeout");
+		ts = NIP_NOW();
+		nd_dma_us += ts - tw;
+		if (c + 1 < UVC_FRAME_CHUNKS) {
+			nip_kick(fbphys, stride, dphys, c + 1);
+			lim = NIP_CHUNK_LINES * (unsigned int)(c + 1);
+		} else {
+			lim = NIP_LINES;
+		}
+		for (; L < lim; L++)
+			nip_line(w, L);
+		if (c + 1 == UVC_FRAME_CHUNKS)
+			nip_wbinv(w + (lim - 1) * NIP_LINE_WORDS);
+		tw = NIP_NOW();
+		nd_swap_us += tw - ts;
+		*csc_us += tw - tw0;
+		fin = c + 1 == UVC_FRAME_CHUNKS ? UVC_FRAME_CHUNKS : c;
+		while (sent < fin) {
+			struct UsbbdDeviceRequest *r = &vq_req[vb + sent];
+
+			if (!run) {
+				vq_abort(nsub);
+				return UVC_ERR_STOPPED;
+			}
+			if (sent >= UVC_VQ_WINDOW) {
+				unsigned int tq = sceKernelGetSystemTimeLow();
+
+				ret = vq_wait(vb + sent - UVC_VQ_WINDOW);
+				*send_us += sceKernelGetSystemTimeLow() - tq;
+				if (ret != 0) {
+					vq_abort(nsub);
+					return ret < 0 ? ret : NIP_DROPPED;
+				}
+			}
+			*r = (struct UsbbdDeviceRequest){
+				.endpoint = &endpoints[1],
+				.data = slots + (size_t)sent * UVC_FRAME_STRIDE,
+				.size = sent == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE,
+				.isControlRequest = 0,
+				.onComplete = vq_on_complete,
+				.transmitted = 0,
+				.returnCode = 0,
+				.next = NULL,
+				.unused = NULL,
+				.physicalAddress = NULL
+			};
+			if (sent == 0)
+				video_wait_audio_quiet();
+			ret = sceUsbbdReqSend(r);
+			if (ret < 0) {
+				vq_abort(nsub);
+				return ret;
+			}
+			vq_sub[vb + sent] = 1;
+			vq_tail[set] = 1;
+			nsub++;
+			sent++;
+		}
+	}
+	nip_clean[set] = 1;
+	nip_fail = 0;
+	nd_ip_frames++;
+	return NIP_DONE;
+}
+#endif /* UVC_NOME_INPLACE */
+
+#if UVC_NOME_INPLACE && UVC_NOME_DIRECT
+/*
+ * Direct path (NOME, 8888 frames in VRAM): no DMA, no staging. The logs showed the first load of every
+ * line of the DMA'd slot costing 210-280 cycles against 55-70 on an idle bus: main RAM is the path the
+ * game's GE and CPU are hammering. VRAM is on a different path (hardware notes, "the bus"), so the CPU
+ * reads the framebuffer in VRAM itself, line by line (one VRAM miss per 16 pixels), and writes the
+ * swapped pixels straight into the USB slot. The destination is never read: each output line is
+ * claimed with cache 0x18 (create dirty exclusive, ~6 cycles, no fetch), filled completely and written
+ * back with 0x1B. Nothing touches the DMACPlus channel, so a game that uses it can't break the stream.
+ *
+ * The pixel stream starts at byte 12, so source line g (16 pixels, always inside one source row)
+ * fills words 3..15 of output line g and words 0..2 of line g + 1. Line 0 also holds the header (words
+ * 0..2 written by the CPU after the claim); the last line (8160) holds 3 pixels and 13 words of
+ * garbage behind the frame, which are never sent. Request r ends in output line 240 (r + 1) - 1, so it
+ * is queued as soon as that line is written back; request 33 also needs line 8160.
+ * The per-line work (claim, load, swap, store, write-back) is src/swap_asm.S, one call per source row.
+ * Not run on hardware.
+ */
+static inline void nd_cde(void *p)
+{
+	__asm__ volatile("cache 0x18, 0(%0)" : : "r"(p) : "memory");
+}
+
+/*
+ * src/swap_asm.S: the swap loop, hand written in assembly (not compiled). Processes nlines 64-byte lines: for each,
+ * claims the next dst line (cache 0x18), reads the 16 source pixels, stores the 0xFFRRGGBB words at byte 12 of the dst
+ * line (the stream starts 12 bytes into the slot) and writes the dst line back (cache 0x1B). src and line0 are
+ * 64-byte aligned. In the debug build cy[0..2] receive the Count ticks of: claim + first half-line loads, rest of
+ * the line, write-back. The caller does the flip check, the USB submits and the header.
+ */
+extern void uvc_swap_lines(const u32 *src, u32 *line0, unsigned int nlines, unsigned int *cy);
+
+static int nd_eligible(const void *fb, int stride_px)
+{
+	u32 phys = (u32)(uintptr_t)fb & 0x1fffffffu;
+
+	return phys >= 0x04000000u && phys < 0x04200000u && !(phys & 63u) &&
+	       stride_px >= UVC_FRAME_W && stride_px <= 1024 && !(stride_px & 15);
+}
+
+static int nd_submit(int set, int r, unsigned char *slots, int *nsub, unsigned int *send_us)
+{
+	int vb = set * UVC_FRAME_CHUNKS, ret;
+	struct UsbbdDeviceRequest *rq = &vq_req[vb + r];
+
+	if (!run) {
+		vq_abort(*nsub);
+		return UVC_ERR_STOPPED;
+	}
+	if (r >= UVC_VQ_WINDOW) {
+		unsigned int tq = sceKernelGetSystemTimeLow();
+
+		ret = vq_wait(vb + r - UVC_VQ_WINDOW);
+		*send_us += sceKernelGetSystemTimeLow() - tq;
+		if (ret != 0) {
+			vq_abort(*nsub);
+			return ret < 0 ? ret : NIP_DROPPED;
+		}
+	}
+	*rq = (struct UsbbdDeviceRequest){
+		.endpoint = &endpoints[1],
+		.data = slots + (size_t)r * UVC_FRAME_STRIDE,
+		.size = r == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE,
+		.isControlRequest = 0,
+		.onComplete = vq_on_complete,
+		.transmitted = 0,
+		.returnCode = 0,
+		.next = NULL,
+		.unused = NULL,
+		.physicalAddress = NULL
+	};
+	if (r == 0)
+		video_wait_audio_quiet();
+	ret = sceUsbbdReqSend(rq);
+	if (ret < 0) {
+		vq_abort(*nsub);
+		return ret;
+	}
+	vq_sub[vb + r] = 1;
+	vq_tail[set] = 1;
+	(*nsub)++;
+	return 0;
+}
+
+static int nome_direct_frame(int set, unsigned char *slots, u32 hdr0, const void *fbaddr, int stride,
+			     unsigned int *csc_us, unsigned int *send_us)
+{
+	const u32 *src = (const u32 *)(((u32)(uintptr_t)fbaddr & 0x1fffffffu) | 0x80000000u);
+	u32 *w = (u32 *)slots;
+	const unsigned int lines = (UVC_FRAME_W * UVC_FRAME_H) / 16;
+	const unsigned int per_row = UVC_FRAME_W / 16;
+	unsigned int g, row, t0 = NIP_NOW(), tsend0 = *send_us;
+	int nsub = 0, ret, r = 0, restarts = 0;
+	u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
+
+	nd_cde(w);
+	w[0] = hdr0;
+	w[1] = 0;
+	w[2] = 0;
+	for (row = 0; row < UVC_FRAME_H; row++) {
+#if UVC_FLIP_V
+		unsigned int sr = UVC_FRAME_H - 1 - row;
+#else
+		unsigned int sr = row;
+#endif
+		/* one source row = per_row lines; line g = row * per_row + k fills dst line g (see uvc_swap_lines) */
+#if UVC_DEBUG
+		unsigned int cy[3] = { 0, 0, 0 };
+
+		uvc_swap_lines(src + (size_t)sr * (unsigned int)stride, w + (size_t)row * per_row * 16, per_row, cy);
+		nd_cy_load += cy[0];	/* claim + first half-line loads: the VRAM miss */
+		nd_cy_alu += cy[1];
+		nd_cy_wb += cy[2];
+#else
+		uvc_swap_lines(src + (size_t)sr * (unsigned int)stride, w + (size_t)row * per_row * 16, per_row, NULL);
+#endif
+		g = (row + 1) * per_row;	/* lines done once this row is */
+		/*
+		 * Follow the display. The row just read is only trusted if the display address is still the one
+		 * the row was read from: the game redraws the buffer it has just flipped away from, so a row
+		 * read after a flip may be half redrawn (the black bars and mixed bands of the captures).
+		 * Dropping the whole frame instead (the previous build) lost almost every frame of a game that
+		 * flips every vblank once the read, preempted by the game at the lower thread priority, spanned
+		 * a vblank. On a flip the new front buffer is a complete frame and stays one for at least a
+		 * frame period, so: before anything was queued, start the frame over from it; afterwards,
+		 * re-read this row from it (a seam between two consecutive frames, like any unsynchronised
+		 * capture, but never garbage). The check comes before the row's request can be queued.
+		 */
+		{
+			u32 now = (u32)(uintptr_t)sceDmacplusLcdcGetBaseAddr() & 0x1fffffffu;
+
+			if (now != phys) {
+				int fw = 0, fs = 0, ff = -1;
+
+				/* a flip that also changed the mode would make the new buffer unreadable the same way */
+				if (sceDmacplusLcdcGetFormat(&fw, &fs, &ff) < 0 || ff != SCE_DMACPLUS_LCDC_FORMAT_RGBA8888 ||
+				    fs != stride || !nd_eligible((const void *)(uintptr_t)now, fs))
+					goto torn;
+				phys = now;
+				src = (const u32 *)(now | 0x80000000u);
+				nd_flips++;
+				if (nsub == 0 && restarts < 2) {
+					restarts++;
+					nd_restarts++;
+					nd_cde(w);
+					w[0] = hdr0;
+					w[1] = 0;
+					w[2] = 0;
+					row = (unsigned int)-1;	/* the loop's row++ lands on row 0 */
+				} else {
+					row--;	/* the loop's row++ lands on this row again */
+				}
+				continue;
+			}
+		}
+		/* Never sleep while the framebuffer is being read. The first UVC_VQ_WINDOW requests are queued
+		 * as they complete (that never waits), the rest after the read. */
+		if (r < UVC_FRAME_CHUNKS - 1 && g == NIP_CHUNK_LINES * (unsigned int)(r + 1)) {
+			if (r < UVC_VQ_WINDOW) {
+				ret = nd_submit(set, r, slots, &nsub, send_us);
+				if (ret != 0)
+					return ret;
+			}
+			r++;
+		}
+	}
+	nip_wbinv(w + lines * 16);
+	{
+		int q;
+
+		for (q = r < UVC_VQ_WINDOW ? r : UVC_VQ_WINDOW; q <= r; q++) {
+			ret = nd_submit(set, q, slots, &nsub, send_us);
+			if (ret != 0)
+				return ret;
+		}
+	}
+	nd_swap_us += NIP_NOW() - t0 - (*send_us - tsend0);
+	*csc_us += NIP_NOW() - t0 - (*send_us - tsend0);
+	nip_clean[set] = 1;
+	nd_ip_frames++;
+	return NIP_DONE;
+torn:
+	/* the display mode changed under the read: the frame is not sent */
+	nip_wbinv(w + lines * 16);
+	vq_abort(nsub);
+	nip_clean[set] = 1;
+	nd_torn++;
+	return NIP_DROPPED;
+}
+#endif /* UVC_NOME_DIRECT */
+
+/*
+ * CPU conversion into the slot set: chunk c's pixels go to slots + 12 + c * STRIDE (one contiguous
+ * stream behind the single 12-byte header), request r covers [r * STRIDE, (r + 1) * STRIDE) and is
+ * queued as soon as chunk r is converted. The frame's tail stays on the wire while the next frame is
+ * converted into the other set; a set is only waited for when it is about to be overwritten.
+ */
+static int convert_and_send_frame_yuy2_nome(int fid, void *fbaddr, int fbstride, int fbpixelformat,
+					    unsigned int *csc_us, unsigned int *send_us)
+{
+	int set = nome_set;
+	unsigned char *slots = nome_set_base(set);
+	int vb = set * UVC_FRAME_CHUNKS;
+	int bpp, chunk, nsub = 0, ret;
+	static unsigned int clk_n;
+	u32 *h = (u32 *)slots;
+	u32 flags = UVC_STREAM_EOH | UVC_STREAM_EOF;
+	unsigned int t0 = sceKernelGetSystemTimeLow();
+	int dma_ok = 0;
+
+	if (!(clk_n++ & 255))
+		nome_clock_apply();
+	switch (fbpixelformat) {
+	case PSP_DISPLAY_PIXEL_FORMAT_8888:
+		bpp = 4;
+		break;
+	case PSP_DISPLAY_PIXEL_FORMAT_565:
+	case PSP_DISPLAY_PIXEL_FORMAT_5551:
+	case PSP_DISPLAY_PIXEL_FORMAT_4444:
+		bpp = 2;
+		break;
+	default:
+		return UVC_ERR_PIXEL_FORMAT_UNKNOWN;
+	}
+
+	dma_ok = nome_dma_begin(fbstride, bpp) == 0;
+
+	if (vq_tail[set]) {
+		unsigned int tw = sceKernelGetSystemTimeLow();
+
+		ret = vq_wait_set(set);
+		*send_us += sceKernelGetSystemTimeLow() - tw;
+		if (ret != 0) {
+			vq_abort(0);
+			return ret < 0 ? ret : 0;
+		}
+	}
+	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
+		vq_done[vb + chunk] = 0;
+		vq_sub[vb + chunk] = 0;
+	}
+	if (fid)
+		flags |= UVC_STREAM_FID;
+#if UVC_NOME_INPLACE && UVC_NOME_DIRECT
+	if (fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 && nd_eligible(fbaddr, fbstride)) {
+		ret = nome_direct_frame(set, slots, UVC_PAYLOAD_HEADER_SIZE | (flags << 8), fbaddr, fbstride, csc_us,
+					send_us);
+		if (ret == NIP_DONE)
+			nome_set ^= 1;
+		return ret == NIP_DROPPED ? 0 : ret;
+	}
+#endif
+#if UVC_NOME_INPLACE
+	if (fbpixelformat == PSP_DISPLAY_PIXEL_FORMAT_8888 && nip_eligible(fbaddr, fbstride)) {
+		ret = nome_inplace_frame(set, slots, UVC_PAYLOAD_HEADER_SIZE | (flags << 8), fbaddr, fbstride,
+					 csc_us, send_us);
+		if (ret != NIP_FALLBACK) {
+			if (ret == NIP_DONE)
+				nome_set ^= 1;
+			return ret == NIP_DROPPED ? 0 : ret;
+		}
+		nd_ip_fb++;
+	}
+	nip_clean[set] = 0;	/* the CPU path below leaves lines of this set in the cache */
+#endif
+	h[0] = UVC_PAYLOAD_HEADER_SIZE | (flags << 8);
+	h[1] = 0;
+	h[2] = 0;
+
+	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
+		struct UsbbdDeviceRequest *r = &vq_req[vb + chunk];
+		const unsigned char *src = (const unsigned char *)fbaddr +
+			(size_t)chunk * UVC_CHUNK_ROWS * fbstride * bpp;
+		unsigned char *dst = slots + (size_t)chunk * UVC_FRAME_STRIDE + UVC_PAYLOAD_HEADER_SIZE;
+		unsigned int tc0 = sceKernelGetSystemTimeLow();
+		const unsigned char *stage;
+
+		stage = dma_ok ? nome_dma_fetch(fbaddr, fbstride, bpp, chunk) : NULL;
+		if (stage) {
+			/* the chunk's source rows are in cached RAM (pitch fbstride); swap them, flipped */
+			unsigned int ts0 = sceKernelGetSystemTimeLow();
+			int k;
+
+			for (k = 0; k < UVC_CHUNK_ROWS; k++) {
+#if UVC_FLIP_V
+				const unsigned char *rsrc = stage + (size_t)(UVC_CHUNK_ROWS - 1 - k) * fbstride * bpp;
+#else
+				const unsigned char *rsrc = stage + (size_t)k * fbstride * bpp;
+#endif
+				unsigned char *rdst = dst + (size_t)k * UVC_FRAME_W * 4;
+
+				switch (fbpixelformat) {
+				case PSP_DISPLAY_PIXEL_FORMAT_8888:
+					r8g8b8a8_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				case PSP_DISPLAY_PIXEL_FORMAT_565:
+					r5g6b5_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				case PSP_DISPLAY_PIXEL_FORMAT_5551:
+					r5g5b5a1_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				default:
+					r4g4b4a4_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				}
+			}
+			nd_swap_us += sceKernelGetSystemTimeLow() - ts0;
+		} else {
+#if UVC_FLIP_V
+		/* vertical flip: output row k of this chunk is source row (H - 1 - (chunk * ROWS + k)); the copy is
+		 * per row anyway, so reversing the row order costs nothing */
+		{
+			int k;
+
+			for (k = 0; k < UVC_CHUNK_ROWS; k++) {
+				const unsigned char *rsrc = (const unsigned char *)fbaddr +
+					(size_t)(UVC_FRAME_H - 1 - (chunk * UVC_CHUNK_ROWS + k)) * fbstride * bpp;
+				unsigned char *rdst = dst + (size_t)k * UVC_FRAME_W * 4;
+
+				switch (fbpixelformat) {
+				case PSP_DISPLAY_PIXEL_FORMAT_8888:
+					r8g8b8a8_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				case PSP_DISPLAY_PIXEL_FORMAT_565:
+					r5g6b5_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				case PSP_DISPLAY_PIXEL_FORMAT_5551:
+					r5g5b5a1_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				default:
+					r4g4b4a4_to_bgrx(rsrc, rdst, fbstride, UVC_FRAME_W, 1);
+					break;
+				}
+			}
+		}
+#else
+		switch (fbpixelformat) {
+		case PSP_DISPLAY_PIXEL_FORMAT_8888:
+			r8g8b8a8_to_bgrx(src, dst, fbstride, UVC_FRAME_W, UVC_CHUNK_ROWS);
+			break;
+		case PSP_DISPLAY_PIXEL_FORMAT_565:
+			r5g6b5_to_bgrx(src, dst, fbstride, UVC_FRAME_W, UVC_CHUNK_ROWS);
+			break;
+		case PSP_DISPLAY_PIXEL_FORMAT_5551:
+			r5g5b5a1_to_bgrx(src, dst, fbstride, UVC_FRAME_W, UVC_CHUNK_ROWS);
+			break;
+		default:
+			r4g4b4a4_to_bgrx(src, dst, fbstride, UVC_FRAME_W, UVC_CHUNK_ROWS);
+			break;
+		}
+#endif
+		}
+		sceKernelDcacheWritebackRange(slots + (size_t)chunk * UVC_FRAME_STRIDE,
+					      UVC_FRAME_STRIDE + UVC_PAYLOAD_HEADER_SIZE);
+		*csc_us += sceKernelGetSystemTimeLow() - tc0;	/* pure conversion + writeback, no waits */
+		if (!run) {
+			vq_abort(nsub);
+			return UVC_ERR_STOPPED;
+		}
+		if (chunk >= UVC_VQ_WINDOW) {
+			unsigned int tw = sceKernelGetSystemTimeLow();
+
+			ret = vq_wait(vb + chunk - UVC_VQ_WINDOW);
+			*send_us += sceKernelGetSystemTimeLow() - tw;	/* time blocked on USB */
+			if (ret != 0) {
+				vq_abort(nsub);
+				return ret < 0 ? ret : 0;
+			}
+		}
+		*r = (struct UsbbdDeviceRequest){
+			.endpoint = &endpoints[1],
+			.data = slots + (size_t)chunk * UVC_FRAME_STRIDE,
+			.size = chunk == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE,
+			.isControlRequest = 0,
+			.onComplete = vq_on_complete,
+			.transmitted = 0,
+			.returnCode = 0,
+			.next = NULL,
+			.unused = NULL,
+			.physicalAddress = NULL
+		};
+		if (chunk == 0)
+			video_wait_audio_quiet();
+		ret = sceUsbbdReqSend(r);
+		if (ret < 0) {
+			vq_abort(nsub);
+			return ret;
+		}
+		vq_sub[vb + chunk] = 1;
+		vq_tail[set] = 1;
+		nsub++;
+	}
+	(void)t0;
+	nome_set ^= 1;
+	return 0;
+}
+#endif
+
 static int send_frame(struct stream_stats *stats)
 {
 	static int fid = 0;
@@ -2523,8 +3575,13 @@ static int send_frame(struct stream_stats *stats)
 		}
 #endif
 		note_convert_path(0);
+#if UVC_NOME
+		ret = convert_and_send_frame_yuy2_nome(fid, fbaddr, fbstride, fbpixelformat,
+						       &csc_us, &send_us);
+#else
 		ret = convert_and_send_frame_yuy2(fid, fbaddr, fbstride, fbpixelformat,
 						  &csc_us, &send_us);
+#endif
 		break;
 	default:
 		LOG("Unsupported negotiated format index %d\n",
@@ -2604,6 +3661,9 @@ static void uvc_teardown(struct uvc_state *st)
 		vme_ok = 0;
 		vme_slots_free();
 	}
+#endif
+#if UVC_NOME
+	nome_slots_free();
 #endif
 	if (st->tx_buf_allocated)
 		tx_buf_free();
@@ -2709,6 +3769,11 @@ static int uvc_run(struct uvc_state *st)
 		return ret;
 	st->tx_buf_allocated = 1;
 	LOGNOW("uvc_run: tx buffers allocated\n");
+#if UVC_NOME
+	if (nome_slots_alloc() < 0)
+		return -1;
+	nome_set = 0;
+#endif
 #if UVC_VME
 	if (vme_slots_alloc() == 0) {
 		int vret;
@@ -2881,6 +3946,18 @@ static int uvc_run(struct uvc_state *st)
 				LOG("Stream: %u frames, %u errors, avg CSC %uus, avg USB send %uus\n",
 				    stats.frames, stats.errors, stats.csc_us_total / n,
 				    stats.send_us_total / n);
+				LOG("  nome: cpu %d MHz bus %d MHz; DMA %uus, swap %uus (per frame); fast path %u frames, fell back %u, flips followed %u (restarted %u), dropped (mode change) %u\n",
+				    nome_clock_cpu, nome_clock_bus, nd_dma_us / n, nd_swap_us / n, nd_ip_frames, nd_ip_fb,
+				    nd_flips, nd_restarts, nd_torn);
+				nd_flips = nd_restarts = nd_torn = 0;
+				if (nd_ip_frames) {
+					LOG("  nome loop (COP0 count per frame): first 8 loads %u, rest of line %u, write-back %u; count per us %u\n",
+					    nd_cy_load / nd_ip_frames, nd_cy_alu / nd_ip_frames, nd_cy_wb / nd_ip_frames,
+					    (nd_cy_load + nd_cy_alu + nd_cy_wb) / (nd_swap_us ? nd_swap_us : 1));
+				}
+				nd_dma_us = nd_swap_us = 0;
+				nd_cy_load = nd_cy_alu = nd_cy_wb = 0;
+				nd_ip_frames = nd_ip_fb = 0;
 				{
 					unsigned int wall = (unsigned int)(sceKernelGetSystemTimeLow() - stats_t0);
 					unsigned int iv = wall / n;

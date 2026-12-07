@@ -7,14 +7,25 @@ MAKEFLAGS += -j$(shell nproc)
 # Default: UVC_DEBUG=1 builds uvc_debug.prx with the logger, counters and timers.
 # make UVC_DEBUG=0 builds uvc.prx with no diagnostics at all. build.sh builds both.
 UVC_DEBUG ?= 1
-ifeq ($(UVC_DEBUG),1)
-TARGET ?= uvc_debug
-else
-TARGET ?= uvc
+# UVC_NOME=1: separate target for games that use the ME. No ME code is built (UVC_VME is forced to 0),
+# the CPU converts into two whole-frame slot sets and sends through the deep queue. Output: uvc_nome*.prx.
+UVC_NOME ?= 0
+ifeq ($(UVC_NOME),1)
+UVC_VME := 0
+NOME_SUFFIX = _nome
 endif
-OBJS    = src/main.o src/format_conversion.o src/audio.o stubs/sceDmacplus_driver.o stubs/LoadCoreForKernel.o
+ifeq ($(UVC_DEBUG),1)
+TARGET ?= uvc$(NOME_SUFFIX)_debug
+else
+TARGET ?= uvc$(NOME_SUFFIX)
+endif
+OBJS    = src/main.o src/format_conversion.o src/audio.o stubs/sceDmacplus_driver.o stubs/sceDmac.o stubs/scePower_driver.o stubs/LoadCoreForKernel.o
 ifeq ($(UVC_DEBUG),1)
 OBJS   += src/log.o
+endif
+# The NOME direct path's swap loop is hand-written assembly (src/swap_asm.S).
+ifeq ($(UVC_NOME),1)
+OBJS   += src/swap_asm.o
 endif
 
 INCDIR   = include
@@ -81,7 +92,7 @@ UVC_AUDIO_PHI ?= 2
 UVC_AUDIO_PHASESWEEP ?= 0
 # Frame rate cap, and the priorities of the video and audio threads (bigger = lower).
 UVC_MAX_FPS ?= 60
-UVC_VIDEO_PRIORITY ?= 0x40
+UVC_VIDEO_PRIORITY ?= 0x1D
 # Hold video USB submits back while the audio arming instant is close (see src/main.c).
 UVC_VIDEO_GUARD ?= 1
 UVC_AUDIO_PRIORITY ?= 0x1C
@@ -89,7 +100,16 @@ UVC_USBBUS_ADD ?= 1
 UVC_USBBUS_MASK ?= 0
 CFLAGS   = -G0 -Wall -O2 -MMD -MP -DUVC_DEBUG=$(UVC_DEBUG) -DUVC_AUDIO=$(UVC_AUDIO) -DUVC_AUDIO_HOOKS=$(UVC_AUDIO_HOOKS) -DUVC_AUDIO_BEEP=$(UVC_AUDIO_BEEP) -DUVC_AUDIO_EP=$(UVC_AUDIO_EP) -DUVC_AUDIO_SWEEP=$(UVC_AUDIO_SWEEP) -DUVC_AUDIO_FRAMESWEEP=$(UVC_AUDIO_FRAMESWEEP) -DUVC_AUDIO_STRATEGY=$(UVC_AUDIO_STRATEGY) -DUVC_AUDIO_HS_INTERVAL=$(UVC_AUDIO_HS_INTERVAL) -DUVC_AUDIO_RT_INTERVAL=$(UVC_AUDIO_RT_INTERVAL) -DUVC_AUDIO_REPEAT=$(UVC_AUDIO_REPEAT) -DUVC_AUDIO_CB=$(UVC_AUDIO_CB) -DUVC_MAX_FPS=$(UVC_MAX_FPS) -DUVC_VIDEO_PRIORITY=$(UVC_VIDEO_PRIORITY) -DUVC_VIDEO_GUARD=$(UVC_VIDEO_GUARD) -DUVC_AUDIO_PRIORITY=$(UVC_AUDIO_PRIORITY) -DUVC_USBBUS_PATCH=$(UVC_USBBUS_PATCH) -DUVC_USBBUS_ADD=$(UVC_USBBUS_ADD) -DUVC_USBBUS_MASK=$(UVC_USBBUS_MASK) -DUVC_AUDIO_LOCK=$(UVC_AUDIO_LOCK) -DUVC_AUDIO_PHI=$(UVC_AUDIO_PHI) -DUVC_AUDIO_PHASESWEEP=$(UVC_AUDIO_PHASESWEEP) -DUVC_AUDIO_TIMED=$(UVC_AUDIO_TIMED) -DUVC_AUDIO_ARM_PHASE=$(UVC_AUDIO_ARM_PHASE) -DUVC_AUDIO_EARLY_US=$(UVC_AUDIO_EARLY_US) -DUVC_AUDIO_ARM_AUTO=$(UVC_AUDIO_ARM_AUTO) -DUVC_AUDIO_ARMSWEEP=$(UVC_AUDIO_ARMSWEEP) -DUVC_AUDIO_ARM_OFFSET=$(UVC_AUDIO_ARM_OFFSET) -DUVC_AUDIO_EARLY_RELOCK_US=$(UVC_AUDIO_EARLY_RELOCK_US) -DUVC_AUDIO_RELOCK=$(UVC_AUDIO_RELOCK)
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
-CFLAGS  += -DUVC_VME=$(UVC_VME)
+# NOME: DMACPlus copies VRAM rows into the USB slot, the CPU swaps red/blue in place (see src/main.c). 0 = old path.
+UVC_NOME_INPLACE ?= 1
+# NOME direct path for 8888 frames in VRAM: CPU reads VRAM, writes the slot (no DMA). 0 = DMA + in-place path.
+UVC_NOME_DIRECT ?= 1
+CFLAGS  += -DUVC_NOME_DIRECT=$(UVC_NOME_DIRECT)
+# CPU/bus clock the NOME build forces (MHz); the PLL is set to the CPU clock.
+UVC_CPU_MHZ ?= 333
+UVC_BUS_MHZ ?= 166
+CFLAGS  += -DUVC_CPU_MHZ=$(UVC_CPU_MHZ) -DUVC_BUS_MHZ=$(UVC_BUS_MHZ)
+CFLAGS  += -DUVC_VME=$(UVC_VME) -DUVC_NOME=$(UVC_NOME) -DUVC_NOME_INPLACE=$(UVC_NOME_INPLACE)
 # Bisect switch: make UVC_VME_SKIP_RESET=1 skips the ME reset (CPU converter is used instead).
 UVC_VME_SKIP_RESET ?= 0
 CFLAGS  += -DUVC_VME_SKIP_RESET=$(UVC_VME_SKIP_RESET)

@@ -15,4 +15,12 @@ make UVC_DEBUG=1
 cp uvc_debug.prx dist/uvc_debug.prx
 
 make clean
+make UVC_NOME=1 UVC_DEBUG=0
+cp uvc_nome.prx dist/uvc_nome.prx
+
+make clean
+make UVC_NOME=1 UVC_DEBUG=1
+cp uvc_nome_debug.prx dist/uvc_nome_debug.prx
+
+make clean
 echo "Built dist/uvc.prx and dist/uvc_debug.prx"
