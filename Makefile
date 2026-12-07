@@ -76,6 +76,8 @@ UVC_USBBUS_PATCH ?= 1
 # per-microframe scheme. Needs UVC_AUDIO_CB=1.
 # Arm one request per millisecond from a timer, in the microframe the host polls (see src/main.c).
 UVC_AUDIO_TIMED ?= 1
+# 1: SOF-interrupt gate in the bus driver + completion-anchored sending (no free-running timer, no spin).
+UVC_AUDIO_GATE ?= 1
 # Frame-counter microframe (0..7) in which arming a request meets the host's poll, and how
 # many microseconds before that window the timer fires.
 UVC_AUDIO_ARM_PHASE ?= 0
@@ -104,6 +106,7 @@ CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 UVC_NOME_INPLACE ?= 1
 # NOME direct path for 8888 frames in VRAM: CPU reads VRAM, writes the slot (no DMA). 0 = DMA + in-place path.
 UVC_NOME_DIRECT ?= 1
+CFLAGS  += -DUVC_AUDIO_GATE=$(UVC_AUDIO_GATE)
 CFLAGS  += -DUVC_NOME_DIRECT=$(UVC_NOME_DIRECT)
 # CPU/bus clock the NOME build forces (MHz); the PLL is set to the CPU clock.
 UVC_CPU_MHZ ?= 333

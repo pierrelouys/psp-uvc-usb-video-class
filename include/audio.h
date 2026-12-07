@@ -99,6 +99,14 @@ int usbbus_measure_phase(int ep);
 /* Microframe (0..7) the controller's frame counter shows right now. */
 int usbbus_frame_phase(void);
 
+/* Redirect the bus driver's SOF-interrupt arming so a queued isochronous request is armed
+ * only in the microframe before the host's poll microframe phi (needs
+ * usbbus_target_patch(1, 0)). phi < 0 makes the hook pass through. Returns -1 if the
+ * firmware is not the expected one. usbbus_sof_gate_remove() restores the driver's code. */
+int usbbus_sof_gate(int phi);
+void usbbus_sof_gate_remove(void);
+void usbbus_sof_stats(unsigned int *arms, unsigned int *skips);
+
 /* Only mix while a host is actually reading the audio stream. */
 void audio_capture_set_active(int on);
 

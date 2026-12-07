@@ -813,6 +813,26 @@ static volatile int audio_arm_d = UVC_AUDIO_ARM_PHASE;
 static volatile int audio_meas_phi = -1;
 static volatile int audio_relock = UVC_AUDIO_RELOCK;	/* 1: the late-timer recovery and smoothing */
 /*
+ * UVC_AUDIO_GATE=1 (default): the SOF gate in audio.c arms the request only in the
+ * right microframe. Exactly one request is outstanding at any time (the bus driver
+ * never arms a request queued behind another one). A completion happens in the
+ * host's poll microframe, which is a hardware-synchronised anchor: from that
+ * callback an alarm sends the next request UVC_AUDIO_GATE_UF microframes later, a
+ * little early, and the gate holds it until the microframe before the next poll. No
+ * free-running timer, no spin, about 2 SOF interrupts per millisecond (UF=6).
+ * If the gate cannot be installed the timer scheme below is used, also with one
+ * request outstanding at a time.
+ */
+#ifndef UVC_AUDIO_GATE
+#define UVC_AUDIO_GATE	1
+#endif
+static volatile int audio_gate_run;
+static volatile int audio_gate_errs;
+static volatile int audio_gate_slot;
+/* a restart after a stall keeps the host poll microframe measured before (every measurement within a
+ * session gave the same answer, and a new one costs about 50 ms of silence) */
+static int audio_phi_reuse;
+/*
  * UVC_AUDIO_ARMSWEEP=1: test build. The arming microframe steps through 0..7,
  * 100 ms each, and every packet is a tag instead of audio: left sample =
  * ((measured microframe + 1) << 8) | arming microframe, right sample =
@@ -837,6 +857,50 @@ static void audio_wait_arm_phase(void)
 		;
 	audio_arm_us = sceKernelGetSystemTimeLow();
 }
+
+#if UVC_AUDIO_GATE
+/* Microframes after the poll at which the next request is sent. Each microframe earlier
+ * costs one more SOF interrupt per millisecond (6: 2 per ms, 5: 3 per ms); 7 leaves
+ * almost no slack before the gate's microframe. */
+#ifndef UVC_AUDIO_GATE_UF
+#define UVC_AUDIO_GATE_UF	6
+#endif
+static SceUID audio_gate_alarm_id = -1;
+
+static void audio_gate_send(void)
+{
+	int i = audio_gate_slot;
+
+	if (!audio_timed_run || audio_slot_busy[0] || audio_slot_busy[1])
+		return;
+	audio_slot_busy[i] = 1;
+	if (audio_submit(i) < 0)
+		audio_slot_busy[i] = 0;
+}
+
+static SceUInt audio_gate_alarm(void *common)
+{
+	(void)common;
+	audio_gate_send();
+	return 0;
+}
+
+/* Called from the completion of the previous request, which is the host's poll microframe. */
+static void audio_gate_schedule(void)
+{
+	int el = (usbbus_frame_phase() - audio_meas_phi) & 7;	/* microframes since the poll */
+	int left = UVC_AUDIO_GATE_UF - el;
+
+	if (left <= 0) {					/* the callback itself was late */
+		audio_gate_send();
+		return;
+	}
+	audio_gate_alarm_id = sceKernelSetAlarm((SceUInt)(left * 125 - 60 > 100 ? left * 125 - 60 : 100),
+						audio_gate_alarm, NULL);
+	if (audio_gate_alarm_id < 0)
+		audio_gate_send();
+}
+#endif
 #endif
 
 /* Time of the last completion; only the timing experiments and the debug build read it. */
@@ -896,6 +960,22 @@ static void audio_pkt_on_complete(struct UsbbdDeviceRequest *req)
 		AUSTAT(errors);
 	if (!audio_timed_run && audio_evflag >= 0)
 		sceKernelSetEventFlag(audio_evflag, 1u << idx);
+#if UVC_AUDIO_GATE
+	/* gate mode: the completion (the host's poll microframe) schedules the next request */
+	if (audio_gate_run && audio_timed_run && idx < AUDIO_CB_SLOTS &&
+	    req->returnCode != PSP_USB_RETCODE_CANCELTRANSMISSION &&
+	    req->returnCode != PSP_USB_RETCODE_CANCEL &&
+	    req->returnCode != PSP_USB_RETCODE_CANCEL_ALL) {
+		if (req->returnCode == 0)
+			audio_gate_errs = 0;
+		else
+			audio_gate_errs++;
+		if (audio_gate_errs < 32) {
+			audio_gate_slot = (idx + 1) % AUDIO_CB_SLOTS;
+			audio_gate_schedule();
+		}
+	}
+#endif
 	return;
 #endif
 #if UVC_AUDIO_CB
@@ -1181,7 +1261,8 @@ static int audio_submit(int i)
 		.physicalAddress = NULL
 	};
 #if UVC_AUDIO_TIMED
-	audio_wait_arm_phase();
+	if (!audio_gate_run)
+		audio_wait_arm_phase();
 #endif
 	ret = sceUsbbdReqSend(&audio_req[i].r);
 #if !UVC_AUDIO_CB
@@ -1297,7 +1378,8 @@ static SceUInt audio_alarm(void *common)
 	/* microframes until the arming window opens (0 = inside it) */
 	k = audio_relock ? ((audio_arm_d - usbbus_frame_phase()) & 7) : 0;
 	if (k <= 2) {
-		if (!audio_slot_busy[i]) {
+		/* one request outstanding at a time: the bus driver never arms one queued behind another */
+		if (!audio_slot_busy[0] && !audio_slot_busy[1]) {
 			audio_slot_busy[i] = 1;
 			if (audio_submit(i) < 0)
 				audio_slot_busy[i] = 0;
@@ -1336,12 +1418,22 @@ static void audio_timed_stop(void)
 		sceKernelCancelAlarm(audio_alarm_id);
 		audio_alarm_id = -1;
 	}
+#if UVC_AUDIO_GATE
+	if (audio_gate_alarm_id >= 0) {
+		sceKernelCancelAlarm(audio_gate_alarm_id);
+		audio_gate_alarm_id = -1;
+	}
+#endif
 	sceUsbbdReqCancelAll(&endpoints[AUDIO_ENDPOINT_INDEX]);
 	for (tries = 0; tries < 100 && (audio_slot_busy[0] || audio_slot_busy[1]); tries++)
 		sceKernelDelayThread(1000);
 	if (audio_slot_busy[0] || audio_slot_busy[1])
 		LOG("audio: a request never completed after cancel\n");
 	audio_slot_busy[0] = audio_slot_busy[1] = 0;
+#if UVC_AUDIO_GATE
+	audio_gate_run = 0;
+	usbbus_sof_gate(-1);
+#endif
 }
 
 /* Measure the host's poll microframe (no request may be queued) and start the timer. */
@@ -1354,6 +1446,8 @@ static void audio_timed_start(void)
 		 * start): retry until it is clear rather than using a guessed phase */
 		int phi = -1, n;
 
+		if (audio_phi_reuse && audio_meas_phi >= 0)
+			phi = audio_meas_phi;
 		for (n = 0; n < 40 && phi < 0 && audio_run && audio_streaming; n++) {
 			phi = usbbus_measure_phase(AUDIO_ENDPOINT_INDEX);
 			if (phi < 0)
@@ -1370,7 +1464,25 @@ static void audio_timed_start(void)
 	tm_prev_ret = 0;
 	tm_overhead = 0;
 	tm_stuck_run = 0;
+	audio_gate_run = 0;
+	audio_gate_errs = 0;
+#if UVC_AUDIO_GATE
+	if (audio_meas_phi >= 0 && usbbus_sof_gate(audio_meas_phi) == 0)
+		audio_gate_run = 1;
+	LOG("audio: %s, host poll microframe %d\n",
+	    audio_gate_run ? "SOF gate (completion-anchored)" : "timer (gate unavailable)", audio_meas_phi);
+#endif
 	audio_timed_run = 1;
+	if (audio_gate_run) {
+		/* the first request; every completion schedules the next */
+		audio_gate_slot = 0;
+		audio_slot_busy[0] = 1;
+		if (audio_submit(0) < 0) {
+			audio_slot_busy[0] = 0;
+			LOG("audio: first request failed to send\n");
+		}
+		return;
+	}
 	audio_alarm_id = sceKernelSetAlarm(2000, audio_alarm, NULL);
 	if (audio_alarm_id < 0) {
 		LOG("audio: sceKernelSetAlarm failed: 0x%08X\n", (unsigned)audio_alarm_id);
@@ -1388,15 +1500,17 @@ static void audio_stream_session(void)
 {
 	u32 bits = 0;
 	unsigned int seen, idle = 0;
+	unsigned int last_restart_us = 0;
 	int restart;
 
 	sceKernelPollEventFlag(audio_evflag, AUDIO_EV_ALL | AUDIO_EV_STUCK, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits);
 	audio_capture_set_active(1);
+	audio_phi_reuse = 0;
 	audio_timed_start();
 	seen = audio_done_count;
 
 	while (audio_run && audio_streaming && audio_timed_run) {
-		SceUInt timeout = 20000;
+		SceUInt timeout = audio_gate_run ? 10000 : 20000;
 
 		bits = 0;
 		sceKernelWaitEventFlag(audio_evflag, AUDIO_EV_ALL | AUDIO_EV_STUCK,
@@ -1409,6 +1523,11 @@ static void audio_stream_session(void)
 			restart = 1;
 		}
 		if (restart && audio_run && audio_streaming) {
+			unsigned int now_us = sceKernelGetSystemTimeLow();
+
+			/* two restarts within a second: the phase may really have moved, measure again */
+			audio_phi_reuse = (now_us - last_restart_us) >= 1000000u;
+			last_restart_us = now_us;
 			audio_timed_stop();
 			audio_timed_start();
 			seen = audio_done_count;
@@ -3991,6 +4110,15 @@ static int uvc_run(struct uvc_state *st)
 				LOG("Audio (cumulative): %u packets, %u errors, %u submit errors, %u stalls\n",
 				    audio_usb_stats.packets, audio_usb_stats.errors,
 				    audio_usb_stats.submit_errors, audio_usb_stats.stalls);
+#if UVC_AUDIO_TIMED && UVC_AUDIO_GATE
+				{
+					unsigned int ga, gs;
+
+					usbbus_sof_stats(&ga, &gs);
+					LOG("  sof gate: %s, phi %d, %u armed, %u skipped (not the poll microframe), done %u\n",
+					    audio_gate_run ? "on" : "off", audio_meas_phi, ga, gs, audio_done_count);
+				}
+#endif
 				LOG("  capture: hooks 0x%03X, %u calls, %u frames in, %u late, %u overflow, "
 				    "%u bad ptr, %u unknown len, resyncs chan %u read %u, channels 0x%03X\n",
 				    as.hooks_mask, as.calls, as.frames_in, as.frames_late,
