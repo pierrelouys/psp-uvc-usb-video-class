@@ -187,11 +187,11 @@ static void log_user_memory(void)
 
 static int tx_buf_alloc(void)
 {
-	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
-	static const char *const names[] = { "kernel", "user (top)" };
+	static const int partitions[] = { PSP_MEMORY_PARTITION_USER };
+	static const char *const names[] = { "user (top)" };
 	/* User memory is the game's: take it from the top so the bottom, where
 	 * fixed-address homebrew loads, stays free. */
-	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	static const int types[] = { PSP_SMEM_High };
 	unsigned int i;
 
 	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
@@ -237,8 +237,8 @@ static void tx_buf_free(void)
 /* UVC_FRAME_CHUNKS slots of TX_BUF_STRIDE bytes, filled by the ME and sent as they are. */
 static int vme_slots_alloc(void)
 {
-	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
-	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	static const int partitions[] = { PSP_MEMORY_PARTITION_USER };
+	static const int types[] = { PSP_SMEM_High };
 	unsigned int i;
 	unsigned int size = 2 * VME_SET_SIZE + 64;	/* two sets: ME converts frame N+1 while N is on the wire */
 
@@ -2630,11 +2630,11 @@ static unsigned char *nome_set_base(int i)
 
 static int nome_slots_alloc(void)
 {
-	static const int partitions[] = { PSP_MEMORY_PARTITION_KERNEL, PSP_MEMORY_PARTITION_USER };
-	static const int types[] = { PSP_SMEM_Low, PSP_SMEM_High };
+	static const int partitions[] = { PSP_MEMORY_PARTITION_USER };
+	static const int types[] = { PSP_SMEM_High };
 	unsigned int i, size = 2 * VME_SET_SIZE + 64;
 
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < sizeof(partitions) / sizeof(partitions[0]); i++) {
 		SceUID blk = sceKernelAllocPartitionMemory(partitions[i], "uvc_nome", types[i], size, NULL);
 		unsigned char *base;
 
@@ -3414,6 +3414,46 @@ torn:
 	nd_torn++;
 	return NIP_DROPPED;
 }
+
+/*
+ * HOME menu: impose shows it from its own 5551 buffer in main RAM (display layer 0), not from VRAM.
+ * That buffer is not read at all. The last captured frame (the other slot set) is sent again at a low
+ * rate, so the host's stream stays alive without any DMA copy or conversion while the menu is up.
+ */
+#define NOME_HOLD_DELAY_US	100000
+
+static int nome_hold_frame(u32 hdr0, unsigned int *send_us)
+{
+	int set = nome_set ^ 1;
+	unsigned char *slots = nome_set_base(set);
+	int vb = set * UVC_FRAME_CHUNKS, r, nsub = 0, ret;
+	u32 *h = (u32 *)slots;
+
+	sceKernelDelayThread(NOME_HOLD_DELAY_US);
+	if (!run)
+		return UVC_ERR_STOPPED;
+	if (vq_tail[set]) {
+		ret = vq_wait_set(set);
+		if (ret != 0) {
+			vq_abort(0);
+			return ret < 0 ? ret : 0;
+		}
+	}
+	for (r = 0; r < UVC_FRAME_CHUNKS; r++) {
+		vq_done[vb + r] = 0;
+		vq_sub[vb + r] = 0;
+	}
+	h[0] = hdr0;
+	h[1] = 0;
+	h[2] = 0;
+	sceKernelDcacheWritebackInvalidateRange(slots, 64);
+	for (r = 0; r < UVC_FRAME_CHUNKS; r++) {
+		ret = nd_submit(set, r, slots, &nsub, send_us);
+		if (ret != 0)
+			return ret == NIP_DROPPED ? 0 : ret;
+	}
+	return 0;
+}
 #endif /* UVC_NOME_DIRECT */
 
 /*
@@ -3435,6 +3475,24 @@ static int convert_and_send_frame_yuy2_nome(int fid, void *fbaddr, int fbstride,
 	unsigned int t0 = sceKernelGetSystemTimeLow();
 	int dma_ok = 0;
 
+#if UVC_NOME_INPLACE && UVC_NOME_DIRECT
+	/* scanout outside VRAM = the system's own screen (HOME menu): see nome_hold_frame */
+	{
+		u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
+		static int held;
+		int hold = phys < 0x04000000u || phys >= 0x04200000u;
+
+		if (hold != held) {
+			held = hold;
+			LOG("nome: scanout %p fmt %d: %s\n", fbaddr, fbpixelformat,
+			    hold ? "not VRAM, repeating the last frame" : "VRAM again, capturing");
+		}
+		if (hold)
+			return nome_hold_frame(UVC_PAYLOAD_HEADER_SIZE |
+					       ((UVC_STREAM_EOH | UVC_STREAM_EOF | (fid ? UVC_STREAM_FID : 0)) << 8),
+					       send_us);
+	}
+#endif
 	if (!(clk_n++ & 255))
 		nome_clock_apply();
 	switch (fbpixelformat) {

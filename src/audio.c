@@ -462,9 +462,10 @@ static int my_ChangeChannelConfig(int ch, int format)
 
 	rec(H_ChangeChannelConfig, ch, format, 0, ret);
 
-	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS)
+	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS) {
 		chans[ch].mono = (format & 0x10) != 0;
 		chans[ch].fmt_known = 1;
+	}
 	return ret;
 }
 
