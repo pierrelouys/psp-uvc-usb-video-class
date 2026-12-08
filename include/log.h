@@ -6,9 +6,6 @@
  * logger and every counter, timer and trace that feeds it; UVC_DEBUG=0 (uvc.prx)
  * compiles all of that out, so the plugin does no diagnostic work at all.
  */
-#ifndef UVC_DEBUG
-#define UVC_DEBUG 0
-#endif
 
 #if UVC_DEBUG
 
@@ -35,7 +32,7 @@ void log_shutdown(void);
 #define LOG(...) log_printf(__VA_ARGS__)
 #define LOGNOW(...) log_trace(__VA_ARGS__)
 
-#else /* !UVC_DEBUG */
+#else
 
 static inline int log_init(const char *module_path) { (void)module_path; return 0; }
 static inline void log_flush(void) { }

@@ -1,5 +1,5 @@
 /*
- * swap_asm.S - the NOME direct path's pixel loop, hand written (not compiled, so the compiler cannot reschedule it).
+ * swap_asm.S - the 8888 pixel loop of the direct VRAM path, hand written (not compiled, so the compiler cannot reschedule it).
  *
  *   void uvc_swap_lines(const u32 *src, u32 *line0, unsigned int nlines, unsigned int *cy);
  *
@@ -9,7 +9,7 @@
  *     12 bytes into the slot, behind the UVC header, so the last 3 pixels spill into words 0..2 of line L + 1),
  *   - cache 0x1B (hit writeback-invalidate) on dst line L, which is complete by then.
  * src and line0 must be 64-byte aligned. line0 is the slot's dst line, cached address. Same contract as the C loop
- * it replaces (nome_direct_frame); the caller does the flip check, the USB submits and the header.
+ * it replaces (capture_frame in main.c); the caller does the flip check, the USB submits and the header.
  *
  * The swap is two ALU instructions per pixel, not three:
  *     ins   v1, x, 8, 24     v1 = (v1 & 0xFF) | (x << 8)      v1 bits 7..0 are 0xFF and nothing else writes them

@@ -3,19 +3,6 @@
 #include "uac.h"
 #include "audio.h"
 
-/* Build with UVC_AUDIO=0 (see Makefile) for a video-only device. */
-#ifndef UVC_AUDIO
-#define UVC_AUDIO 1
-#endif
-/* USB endpoint number of the audio IN endpoint (the driver slot stays endpoints[2]). */
-#ifndef UVC_AUDIO_EP
-#define UVC_AUDIO_EP 2
-#endif
-/* Capture hooks on the sceAudio syscalls; 0 keeps the (silent) audio device only. */
-#ifndef UVC_AUDIO_HOOKS
-#define UVC_AUDIO_HOOKS 1
-#endif
-
 /*
  * USB definitions
  */
@@ -38,9 +25,8 @@
 #define INPUT_TERMINAL_ID		1
 #define OUTPUT_TERMINAL_ID		2
 
-#define FORMAT_INDEX_UNCOMPRESSED_YUY2	1
+#define FORMAT_INDEX_RGB32	1
 
-#if UVC_AUDIO
 /* Audio function: dummy interface (carries the IAD), control, streaming. */
 #define AUDIO_DUMMY_INTERFACE		3
 #define AUDIO_CONTROL_INTERFACE		4
@@ -51,40 +37,22 @@
 #define AUDIO_ALT_STREAMING		1
 #define AUDIO_EP_MAXPACKET		192	/* >= AUDIO_PKT_MAX_FRAMES * 4 */
 
-/* High-speed bInterval of the audio endpoint (see Makefile) */
-#ifndef UVC_AUDIO_HS_INTERVAL
-#define UVC_AUDIO_HS_INTERVAL	4
-#endif
+/* High-speed bInterval of the audio endpoint. The PSP bus driver arms isochronous packets for frame
+ * (FN+1)|((1<<(bInterval-1))-1) unless patched (see audio.c). */
+#define AUDIO_HS_INTERVAL		4
 #define NUM_INTERFACES			6
 #define NUM_ENDPOINTS			3
-#else
-#define NUM_INTERFACES			3
-#define NUM_ENDPOINTS			2
-#endif
 
 /*
  * Helper macros
  */
 
-#define VIDEO_FRAME_SIZE_YUY2(w, h)		((w) * (h) * 2)
-
-#ifndef UVC_NOME
-#define UVC_NOME 0
-#endif
-/* NOME build: the frame is sent as uncompressed RGB32 (no colour conversion on the CPU). */
-#if UVC_NOME
+/* The frame is sent as uncompressed RGB32 (the CPU only widens/swaps channels, there is no colour conversion). */
 #define UVC_VIDEO_BPP			4
 #define UVC_VIDEO_GUID			UVC_GUID_FORMAT_RGB32
 #define UVC_VIDEO_BITS			32
 #define UVC_VIDEO_BITRATE_BPP		32
 #define UVC_VIDEO_DEFAULT_FPS		30
-#else
-#define UVC_VIDEO_BPP			2
-#define UVC_VIDEO_GUID			UVC_GUID_FORMAT_YUY2
-#define UVC_VIDEO_BITS			16
-#define UVC_VIDEO_BITRATE_BPP		12
-#define UVC_VIDEO_DEFAULT_FPS		60
-#endif
 #define VIDEO_FRAME_SIZE(w, h)			((w) * (h) * UVC_VIDEO_BPP)
 
 #define FRAME_BITRATE(w, h, bpp, interval)	(((w) * (h) * (bpp)) / ((interval) * 100 * 1E-9))
@@ -146,9 +114,9 @@ DECLARE_UVC_FRAME_UNCOMPRESSED(2);
 
 static struct __attribute__((packed)) {
 	struct UVC_INPUT_HEADER_DESCRIPTOR(1, 1) input_header_descriptor;
-	struct uvc_format_uncompressed format_uncompressed_yuy2;
-	struct UVC_FRAME_UNCOMPRESSED(2) frames_uncompressed_yuy2[1];
-	struct uvc_color_matching_descriptor format_uncompressed_yuy2_color_matching;
+	struct uvc_format_uncompressed format_rgb32;
+	struct UVC_FRAME_UNCOMPRESSED(2) frames_rgb32[1];
+	struct uvc_color_matching_descriptor format_rgb32_color_matching;
 } video_streaming_descriptors = {
 	.input_header_descriptor = {
 		.bLength			= sizeof(video_streaming_descriptors.input_header_descriptor),
@@ -165,11 +133,11 @@ static struct __attribute__((packed)) {
 		.bControlSize			= 1,
 		.bmaControls			= {{0}, },
 	},
-	.format_uncompressed_yuy2 = {
-		.bLength			= sizeof(video_streaming_descriptors.format_uncompressed_yuy2),
+	.format_rgb32 = {
+		.bLength			= sizeof(video_streaming_descriptors.format_rgb32),
 		.bDescriptorType		= USB_DT_CS_INTERFACE,
 		.bDescriptorSubType		= UVC_VS_FORMAT_UNCOMPRESSED,
-		.bFormatIndex			= FORMAT_INDEX_UNCOMPRESSED_YUY2,
+		.bFormatIndex			= FORMAT_INDEX_RGB32,
 		.bNumFrameDescriptors		= 1,
 		.guidFormat			= UVC_VIDEO_GUID,
 		.bBitsPerPixel			= UVC_VIDEO_BITS,
@@ -179,7 +147,7 @@ static struct __attribute__((packed)) {
 		.bmInterfaceFlags		= 0,
 		.bCopyProtect			= 0,
 	},
-	.frames_uncompressed_yuy2 = {
+	.frames_rgb32 = {
 		(struct UVC_FRAME_UNCOMPRESSED(2)){
 			.bLength			= UVC_DT_FRAME_UNCOMPRESSED_SIZE(2),
 			.bDescriptorType		= USB_DT_CS_INTERFACE,
@@ -196,8 +164,8 @@ static struct __attribute__((packed)) {
 			.dwFrameInterval		= {FPS_TO_INTERVAL(60), FPS_TO_INTERVAL(30)},
 		},
 	},
-	.format_uncompressed_yuy2_color_matching = {
-		.bLength			= sizeof(video_streaming_descriptors.format_uncompressed_yuy2_color_matching),
+	.format_rgb32_color_matching = {
+		.bLength			= sizeof(video_streaming_descriptors.format_rgb32_color_matching),
 		.bDescriptorType		= USB_DT_CS_INTERFACE,
 		.bDescriptorSubType		= UVC_VS_COLORFORMAT,
 		.bColorPrimaries		= 0,
@@ -206,7 +174,6 @@ static struct __attribute__((packed)) {
 	},
 };
 
-#if UVC_AUDIO
 /* Interface Association Descriptor for the audio function */
 static
 unsigned char audio_interface_association_descriptor[] = {
@@ -327,9 +294,6 @@ static struct audio_endpoint_extension_desc audio_endpoint_extension = {
 	 sizeof(audio_control_descriptors) + \
 	 sizeof(audio_streaming_descriptors) + \
 	 sizeof(struct uac_cs_endpoint_descriptor))
-#else
-#define AUDIO_CONFIG_LENGTH	0
-#endif
 
 /*
  * The bus driver reads its interface table as { up to two descriptors (the
@@ -345,9 +309,7 @@ static
 struct SceUdcdEndpoint endpoints[NUM_ENDPOINTS] __attribute__((aligned(16))) = {
 	{0, 0, 0},
 	{1, 0, 0},
-#if UVC_AUDIO
 	{2, 0, 0},
-#endif
 };
 
 /* Interface */
@@ -357,23 +319,6 @@ struct SceUdcdInterface interface __attribute__((aligned(16))) = {
 	.interfaceNumber	= 0,
 	.numInterfaces		= NUM_INTERFACES
 };
-
-#if 0
-/* String descriptors */
-static
-struct SceUdcdStringDescriptor string_descriptor_product = {
-	8,
-	USB_DT_STRING,
-	{'P', 'S', 'P'}
-};
-
-static
-struct SceUdcdStringDescriptor string_descriptor_serial = {
-	8,
-	USB_DT_STRING,
-	{'U', 'V', 'C'}
-};
-#endif
 
 /* Hi-Speed device descriptor */
 static
@@ -406,19 +351,17 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[NUM_ENDPOINTS] __attribute__((align
 		0x200,				/* wMaxPacketSize */
 		0x00				/* bInterval */
 	},
-#if UVC_AUDIO
 	/* Audio Streaming endpoint: isochronous IN, one packet per millisecond */
 	{
 		.bLength		= UAC_DT_ENDPOINT_AUDIO_SIZE,
 		.bDescriptorType	= USB_DT_ENDPOINT,
-		.bEndpointAddress	= USB_ENDPOINT_IN | UVC_AUDIO_EP,
+		.bEndpointAddress	= USB_ENDPOINT_IN | AUDIO_ENDPOINT_INDEX,
 		.bmAttributes		= UAC_EP_ATTR_ISO_ASYNC,
 		.wMaxPacketSize		= AUDIO_EP_MAXPACKET,
-		.bInterval		= UVC_AUDIO_HS_INTERVAL,
+		.bInterval		= AUDIO_HS_INTERVAL,
 		.extra			= (unsigned char *)&audio_endpoint_extension,
 		.extraLength		= sizeof(audio_endpoint_extension),
 	},
-#endif
 	{
 		0,
 	}
@@ -426,7 +369,7 @@ struct SceUdcdEndpointDescriptor endpdesc_hi[NUM_ENDPOINTS] __attribute__((align
 
 /* Hi-Speed interface descriptor */
 static
-struct SceUdcdInterfaceDescriptor interdesc_hi[NUM_INTERFACES + (UVC_AUDIO ? 2 : 1)] __attribute__((aligned(16))) = {
+struct SceUdcdInterfaceDescriptor interdesc_hi[NUM_INTERFACES + 2] __attribute__((aligned(16))) = {
 	{	/* Dummy interface just to include the IAD */
 		USB_DT_INTERFACE_SIZE,
 		USB_DT_INTERFACE,
@@ -470,7 +413,6 @@ struct SceUdcdInterfaceDescriptor interdesc_hi[NUM_INTERFACES + (UVC_AUDIO ? 2 :
 		(void *)&video_streaming_descriptors,
 		sizeof(video_streaming_descriptors)
 	},
-#if UVC_AUDIO
 	{	/* Dummy interface just to include the audio IAD */
 		USB_DT_INTERFACE_SIZE,
 		USB_DT_INTERFACE,
@@ -527,7 +469,6 @@ struct SceUdcdInterfaceDescriptor interdesc_hi[NUM_INTERFACES + (UVC_AUDIO ? 2 :
 		(void *)&audio_streaming_descriptors,
 		sizeof(audio_streaming_descriptors)
 	},
-#endif
 	{
 		0
 	}
@@ -539,14 +480,12 @@ struct psp_usb_interfaces settings_hi[NUM_INTERFACES] __attribute__((aligned(16)
 	{{&interdesc_hi[0], NULL}, 1},
 	{{&interdesc_hi[1], NULL}, 1},
 	{{&interdesc_hi[2], NULL}, 1},
-#if UVC_AUDIO
 	{{&interdesc_hi[3], NULL}, 1},
 	{{&interdesc_hi[4], NULL}, 1},
 	/* streaming interface: alternate settings 0 and 1 are the contiguous
 	 * records interdesc[5] and [6]; the firmware steps from the first by one
 	 * record per alternate, so the second word stays 0 */
 	{{&interdesc_hi[5], NULL}, 2},
-#endif
 };
 
 /* Hi-Speed configuration descriptor */
@@ -603,19 +542,17 @@ struct SceUdcdEndpointDescriptor endpdesc_full[NUM_ENDPOINTS] __attribute__((ali
 		0x40,				/* wMaxPacketSize */
 		0x00				/* bInterval */
 	},
-#if UVC_AUDIO
 	/* Audio Streaming endpoint: isochronous IN, one packet per millisecond */
 	{
 		.bLength		= UAC_DT_ENDPOINT_AUDIO_SIZE,
 		.bDescriptorType	= USB_DT_ENDPOINT,
-		.bEndpointAddress	= USB_ENDPOINT_IN | UVC_AUDIO_EP,
+		.bEndpointAddress	= USB_ENDPOINT_IN | AUDIO_ENDPOINT_INDEX,
 		.bmAttributes		= UAC_EP_ATTR_ISO_ASYNC,
 		.wMaxPacketSize		= AUDIO_EP_MAXPACKET,
 		.bInterval		= 1,
 		.extra			= (unsigned char *)&audio_endpoint_extension,
 		.extraLength		= sizeof(audio_endpoint_extension),
 	},
-#endif
 	{
 		0,
 	}
@@ -623,7 +560,7 @@ struct SceUdcdEndpointDescriptor endpdesc_full[NUM_ENDPOINTS] __attribute__((ali
 
 /* Full-Speed interface descriptor */
 static
-struct SceUdcdInterfaceDescriptor interdesc_full[NUM_INTERFACES + (UVC_AUDIO ? 2 : 1)] __attribute__((aligned(16))) = {
+struct SceUdcdInterfaceDescriptor interdesc_full[NUM_INTERFACES + 2] __attribute__((aligned(16))) = {
 	{	/* Dummy interface just to include the IAD */
 		USB_DT_INTERFACE_SIZE,
 		USB_DT_INTERFACE,
@@ -667,7 +604,6 @@ struct SceUdcdInterfaceDescriptor interdesc_full[NUM_INTERFACES + (UVC_AUDIO ? 2
 		(void *)&video_streaming_descriptors,
 		sizeof(video_streaming_descriptors)
 	},
-#if UVC_AUDIO
 	{	/* Dummy interface just to include the audio IAD */
 		USB_DT_INTERFACE_SIZE,
 		USB_DT_INTERFACE,
@@ -724,7 +660,6 @@ struct SceUdcdInterfaceDescriptor interdesc_full[NUM_INTERFACES + (UVC_AUDIO ? 2
 		(void *)&audio_streaming_descriptors,
 		sizeof(audio_streaming_descriptors)
 	},
-#endif
 	{
 		0
 	}
@@ -736,14 +671,12 @@ struct psp_usb_interfaces settings_full[NUM_INTERFACES] __attribute__((aligned(1
 	{{&interdesc_full[0], NULL}, 1},
 	{{&interdesc_full[1], NULL}, 1},
 	{{&interdesc_full[2], NULL}, 1},
-#if UVC_AUDIO
 	{{&interdesc_full[3], NULL}, 1},
 	{{&interdesc_full[4], NULL}, 1},
 	/* streaming interface: alternate settings 0 and 1 are the contiguous
 	 * records interdesc[5] and [6]; the firmware steps from the first by one
 	 * record per alternate, so the second word stays 0 */
 	{{&interdesc_full[5], NULL}, 2},
-#endif
 };
 
 /* Full-Speed configuration descriptor */
@@ -769,7 +702,6 @@ struct SceUdcdConfiguration config_full __attribute__((aligned(16))) = {
 	&endpdesc_full[0]
 };
 
-#if UVC_AUDIO
 /*
  * If the host refuses the full configuration, main() re-registers the driver
  * with a smaller one. Level 1 drops the class-specific audio endpoint
@@ -796,4 +728,3 @@ static void uvc_descriptors_degrade(int level)
 		interface.numInterfaces = 3;
 	}
 }
-#endif
