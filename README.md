@@ -10,11 +10,14 @@ A plugin that streams your PSP screen and game audio to a computer over USB. It 
 * 480x272 uncompressed RGB32, up to 60 FPS, upside down in the stream (RGB32 hosts show it flipped otherwise).
 * The frame is read by the CPU straight from VRAM and written into the USB buffer, one pass, no DMA and no
   intermediate buffer. All four display formats take this path: **8888** (hand-written assembly,
-  `src/swap_asm.S`), and **565**, **5551**, **4444** (C kernels in `src/main.c`, one 64-byte output line at a
-  time). 16-bit channels are widened by bit replication, so full white is 0xFF.
-* The display address is checked after every row. When a game flips its buffers mid-read, the frame is started
-  over from the new front buffer (or the row is read again), so a frame never mixes a buffer that is being
-  redrawn into the picture.
+  `src/swap_asm.S`: the CPU reads VRAM, the swapped pixels go to the uncached USB buffer as VFPU quads with
+  `sv.q ..., wb`, so they bypass the CPU's load/store unit and the D-cache), **5551** (the same, widened to
+  8888 in the VFPU, 4 pixels per op), and **565**, **4444**
+  (C kernels in `src/main.c`, cached stores, one 64-byte output line at a time). 16-bit channels are widened by
+  bit replication, so full white is 0xFF.
+* The display address is checked after every chunk (8 rows, one USB request). When a game flips its buffers
+  mid-read, the frame is started over from the new front buffer (or the chunk is read again), so a frame never
+  mixes a buffer that is being redrawn into the picture.
 * The scanout has to be in VRAM, on a cache line, with a row pitch that is a multiple of 16 pixels (every
   normal game: 480 wide, stride 512). When it is not (the HOME menu is drawn from main RAM; a game that draws
   into main RAM; an unknown format), the last captured frame is sent again about ten times a second. **The

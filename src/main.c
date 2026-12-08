@@ -93,9 +93,11 @@ static volatile int stream;
 static volatile SceUID main_thid = -1;
 static SceUID uvc_frame_req_evflag = -1;
 /*
- * The frame is built in one of two whole-frame slot sets (slot_mem) and sent as ONE UVC payload: a 12-byte
- * header, then 480x272 RGB32 pixels, handed to the bus driver as UVC_FRAME_CHUNKS requests. The pixel stream
- * starts 12 bytes into the slot, so request r covers slot bytes [r * UVC_FRAME_STRIDE, (r + 1) * UVC_FRAME_STRIDE).
+ * The frame is sent as ONE UVC payload: a 12-byte header, then 480x272 RGB32 pixels, handed to the bus driver as
+ * UVC_FRAME_CHUNKS requests. There is no frame store: the chunks are built one at a time in a ring of UVC_RING_N
+ * chunk buffers (ring_mem), each of which is queued as soon as it is converted and is reused once the bus driver
+ * has given its request back. The pixel stream starts 12 bytes into the payload, so request r is the 15 KB chunk
+ * r of the stream: its buffer holds output lines 240 r .. 240 (r + 1) - 1 (the last one also the 3 words behind them).
  * The picture is sent upside down relative to the framebuffer (RGB32 hosts show it flipped otherwise).
  */
 #define UVC_FRAME_W		480
@@ -105,14 +107,16 @@ static SceUID uvc_frame_req_evflag = -1;
 #define UVC_CHUNK_DATA_SIZE	(UVC_CHUNK_ROWS * UVC_FRAME_W * UVC_VIDEO_BPP)
 #define UVC_CHUNK_SIZE		(UVC_PAYLOAD_HEADER_SIZE + UVC_CHUNK_DATA_SIZE)
 #define UVC_FRAME_STRIDE	UVC_CHUNK_DATA_SIZE
-#define UVC_SET_SIZE		(UVC_FRAME_CHUNKS * UVC_FRAME_STRIDE + 64)
+#define UVC_RING_N		8				/* chunk buffers = requests in flight */
+#define UVC_BUF_SIZE		(UVC_FRAME_STRIDE + 64)	/* a chunk and the line behind it (spill / tail) */
+#define UVC_RING_SIZE		(UVC_RING_N * UVC_BUF_SIZE)
 
 _Static_assert(UVC_FRAME_H % UVC_CHUNK_ROWS == 0, "chunks must cover the frame exactly");
 
 /*
  * Layout restored from 20261207_224615: the audio ring is carved out of one block that has the size of the
  * old "tx buffers + ring" block, with the ring behind the two (now unused) tx buffer strides. The frame
- * slots are allocated right after it, as before, so the plugin's footprint, order and block sizes match.
+ * chunk ring is allocated right after it.
  */
 #define TX_BUF_COUNT	2
 #define TX_BUF_ALIGN	64
@@ -954,8 +958,9 @@ static unsigned int nd_held;		/* sent again instead of captured */
 /* flips of the display address seen while a frame was being read (followed, not dropped), frames restarted
  * because of one before anything was sent, frames abandoned (mode change) */
 static unsigned int nd_flips, nd_restarts, nd_torn;
-/* COP0 Count cycles per phase of the 8888 loop, summed per stats period */
-static unsigned int nd_cy_load, nd_cy_alu, nd_cy_wb;
+/* The two assembly loops (0: 8888, 1: 5551), summed per stats period over the frames that were sent: pixel loop
+ * time and COP0 Count ticks per phase (loads, conversion, quad stores). */
+static unsigned int nd_asm_us[2], nd_cy[2][3];
 
 struct stream_stats {
 	unsigned int frames;
@@ -965,18 +970,17 @@ struct stream_stats {
 };
 
 /*
- * Deep transmit queue. Every chunk has its own request and up to UVC_VQ_WINDOW of them are queued on the
- * endpoint at once, so the controller streams them back to back. The chunk buffers are the slot sets, which
- * are not reused until the frame has fully completed.
+ * Deep transmit queue. Every chunk has its own request and up to UVC_RING_N of them are queued on the endpoint
+ * at once, so the controller streams them back to back. Request i belongs to ring buffer i; a buffer is not
+ * written again until its request has completed (ring_acquire).
  */
-#define UVC_VQ_WINDOW		8
-#define VQ_N		(2 * UVC_FRAME_CHUNKS)	/* one request per chunk, for each of the two slot sets */
+#define VQ_N		UVC_RING_N
 static struct UsbbdDeviceRequest vq_req[VQ_N];
 static volatile int vq_rc[VQ_N];
 static volatile int vq_tx[VQ_N];
 static volatile int vq_done[VQ_N];
 static int vq_sub[VQ_N];	/* submitted and not yet seen complete */
-static int vq_tail[2];	/* the frame sent from this slot set may still be on the wire */
+static int ring_pos;	/* the ring buffer the next chunk of the stream is built in */
 
 static void vq_on_complete(struct UsbbdDeviceRequest *r)
 {
@@ -1013,8 +1017,7 @@ static int vq_wait(int i)
 	return 0;
 }
 
-/* Cancels everything queued (both slot sets) and waits until the bus driver has given every
- * submitted request back. */
+/* Cancels everything queued and waits until the bus driver has given every submitted request back. */
 static void vq_abort(void)
 {
 	int i, any = 0;
@@ -1040,59 +1043,64 @@ static void vq_abort(void)
 	}
 	for (i = 0; i < VQ_N; i++)
 		vq_sub[i] = 0;
-	vq_tail[0] = vq_tail[1] = 0;
 	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
 }
 
-/* Waits for every request submitted from slot set `set`. 0 ok, 1 aborted, < 0 error. */
-static int vq_wait_set(int set)
+/*
+ * Makes ring buffer b writable: the request last sent from it must have left the wire. This is where the
+ * stream sleeps (the USB window is full); the time is counted as send time. 0 ok, FRAME_DROPPED (aborted) or < 0.
+ */
+static int ring_acquire(int b, unsigned int *send_us)
 {
-	int i, ret = 0;
+	if (vq_sub[b]) {
+		unsigned int tq = sceKernelGetSystemTimeLow();
+		int ret = vq_wait(b);
 
-	for (i = set * UVC_FRAME_CHUNKS; i < (set + 1) * UVC_FRAME_CHUNKS && ret == 0; i++)
-		if (vq_sub[i])
-			ret = vq_wait(i);
-	for (i = set * UVC_FRAME_CHUNKS; i < (set + 1) * UVC_FRAME_CHUNKS; i++)
-		vq_sub[i] = 0;
-	vq_tail[set] = 0;
-	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
-	return ret;
-}
-
-static unsigned char *slot_mem;
-static SceUID slots_blk = -1;
-static int cur_set;
-
-static unsigned char *set_base(int i)
-{
-	return slot_mem + (size_t)i * UVC_SET_SIZE;
-}
-
-static int slots_alloc(void)
-{
-	unsigned int size = 2 * UVC_SET_SIZE + 64;
-	SceUID blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_frames", PSP_SMEM_High, size, NULL);
-	unsigned char *base;
-
-	if (blk < 0) {
-		LOG("frame slots alloc (%u bytes) failed: 0x%08X\n", size, blk);
-		return -1;
+		*send_us += sceKernelGetSystemTimeLow() - tq;
+		vq_sub[b] = 0;
+		if (ret != 0) {
+			vq_abort();
+			return ret < 0 ? ret : 1;
+		}
 	}
-	slots_blk = blk;
-	base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
-	memset(base, 0, 2 * UVC_SET_SIZE);
-	sceKernelDcacheWritebackInvalidateRange(base, 2 * UVC_SET_SIZE);
-	slot_mem = base;
-	LOG("frame slots: 2 sets x %u bytes at %p\n", (unsigned int)UVC_SET_SIZE, base);
+	vq_done[b] = 0;
 	return 0;
 }
 
-static void slots_free(void)
+static unsigned char *ring_mem;
+static SceUID ring_blk = -1;
+
+static unsigned char *ring_buf(int b)
 {
-	if (slots_blk >= 0)
-		sceKernelFreePartitionMemory(slots_blk);
-	slots_blk = -1;
-	slot_mem = NULL;
+	return ring_mem + (size_t)b * UVC_BUF_SIZE;
+}
+
+static int ring_alloc(void)
+{
+	unsigned int size = UVC_RING_SIZE + 64;
+	SceUID blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_ring", PSP_SMEM_High, size, NULL);
+	unsigned char *base;
+
+	if (blk < 0) {
+		LOG("chunk ring alloc (%u bytes) failed: 0x%08X\n", size, blk);
+		return -1;
+	}
+	ring_blk = blk;
+	base = (unsigned char *)(((uintptr_t)sceKernelGetBlockHeadAddr(blk) + 63) & ~(uintptr_t)63);
+	memset(base, 0, UVC_RING_SIZE);
+	sceKernelDcacheWritebackInvalidateRange(base, UVC_RING_SIZE);
+	ring_mem = base;
+	ring_pos = 0;
+	LOG("chunk ring: %d buffers x %u bytes at %p\n", UVC_RING_N, (unsigned int)UVC_BUF_SIZE, base);
+	return 0;
+}
+
+static void ring_free(void)
+{
+	if (ring_blk >= 0)
+		sceKernelFreePartitionMemory(ring_blk);
+	ring_blk = -1;
+	ring_mem = NULL;
 }
 
 /* Forces the clocks (a game may lower them after the plugin loaded); checked every 256 frames. */
@@ -1120,18 +1128,22 @@ static void clock_apply(void)
  * game's GE and CPU are hammering (the first load of every line of a DMA'd slot cost 210-280 cycles against
  * 55-70 on an idle bus); VRAM is on a different path, so the CPU reads the framebuffer line by line (one VRAM
  * miss per 64 bytes) and writes the converted pixels straight into the USB slot. The destination is never
- * read: each output line is claimed with cache 0x18 (create dirty exclusive, ~6 cycles, no fetch), filled
- * completely and written back with 0x1B. Nothing touches the DMACPlus channel, so a game that uses it can't
- * break the stream.
+ * read. 8888 (the common case) and 5551 write through the VFPU write buffer (sv.q ..., wb) to the uncached alias of the
+ * slot: no claim, no write-back, no dirty D-cache lines for the next VRAM miss to wait behind, and the header is
+ * simply the first carry of the stream. The 565 and 4444 kernels still claim each output line with cache 0x18 (create
+ * dirty exclusive, ~6 cycles, no fetch), fill it completely and write it back with 0x1B. Nothing touches the
+ * DMACPlus channel, so a game that uses it can't break the stream.
  *
  * The pixel stream starts at byte 12, so source line g (16 pixels, always inside one source row) fills words
- * 3..15 of output line g and words 0..2 of line g + 1. Line 0 also holds the header (words 0..2 written by
- * the CPU after the claim); the last line (8160) holds 3 pixels and 13 words of garbage behind the frame,
- * which are never sent. Request r ends in output line 240 (r + 1) - 1, so it is queued as soon as that line
- * is written back; request 33 also needs line 8160. One kernel call converts one source row (30 lines).
+ * 3..15 of output line g and words 0..2 of line g + 1. Line 0 also holds the header; the last line (8160) holds
+ * 3 pixels and 13 words of garbage behind the frame, which are never sent. Request r ends in output line
+ * 240 (r + 1) - 1, so it is queued as soon as the chunk of rows that ends there is written (8888: and the write
+ * buffer flushed); request 33 also needs line 8160. One kernel call converts one source row (30 lines), or for
+ * 8888 one chunk of rows.
  *
  * Kernels: 8888 is src/swap_asm.S (red and blue swapped, alpha forced to 0xFF, two ALU instructions per
- * pixel). The 16-bit formats are the C kernels below, the same per-line structure with the channels widened
+ * pixel); 5551 is in the same file. 565 and 4444 are the C kernels below, the same per-line structure with the
+ * channels widened
  * (field n bits to 8: v << (8 - n) | v >> (2n - 8), the replication every other capture tool uses, so full
  * white stays 0xFF); alpha is dropped and forced to 0xFF.
  */
@@ -1146,21 +1158,37 @@ static inline void cache_wbinv(const void *p)
 }
 
 /*
- * src/swap_asm.S: the 8888 loop, hand written in assembly (not compiled). Processes nlines 64-byte lines: for
- * each, claims the next dst line (cache 0x18), reads the 16 source pixels, stores the 0xFFRRGGBB words at byte
- * 12 of the dst line and writes the dst line back (cache 0x1B). src and line0 are 64-byte aligned. In the debug
- * build cy[0..2] receive the Count ticks of: claim + first half-line loads, rest of the line, write-back.
+ * src/swap_asm.S: the 8888 and 5551 loops, hand written in assembly (not compiled). Converts nrows source rows (30 lines of
+ * 16 pixels each, row to row by `step` bytes) and writes the output lines with sv.q ..., wb through the VFPU write
+ * buffer to the uncached alias of the slot: no claim, no write-back, nothing in the D-cache. The 12-byte offset of
+ * the pixel stream is carried from line to line in `carry` (see the file's header comment); the first carry of a
+ * frame is the UVC header itself. uvc_wb_flush() waits until everything written that way has reached the bus; it
+ * must come before a request is queued. In the debug build cy[0..2] receive the Count ticks of: the first 8 loads
+ * of every line (the VRAM miss), swap + register moves + the other 8 loads, and the quad stores (write buffer
+ * stalls). uvc_swap5551_vfpu takes the same job (16-bit source, 32 bytes per output line; cy[1] is the
+ * conversion + register moves). Layout and offsets: keep in step with the struct comment in swap_asm.S.
  */
-extern void uvc_swap_lines(const u32 *src, u32 *line0, unsigned int nlines, unsigned int *cy);
+struct uvc_swap_job {
+	const u32 *src;		/* first line of the first source row (VRAM, 64-byte aligned) */
+	int step;		/* bytes from a source row to the next one */
+	u32 *dst;		/* UNCACHED alias of output line 0 of the first row (64-byte aligned) */
+	unsigned int nrows;
+	u32 carry[3];		/* in/out */
+	u32 cy[3];		/* out, debug build */
+};
+_Static_assert(__builtin_offsetof(struct uvc_swap_job, carry) == 16 && __builtin_offsetof(struct uvc_swap_job, cy) == 28,
+	       "struct uvc_swap_job does not match swap_asm.S");
+extern void uvc_swap_rows(struct uvc_swap_job *job);
+extern void uvc_swap5551_vfpu(struct uvc_swap_job *job);
+extern unsigned int uvc_wb_flush(void);
+
+#define UNCACHED(p)	((u32 *)((uintptr_t)(p) | 0x40000000u))
 
 /* 16-bit pixel p (already isolated in the low 16 bits) -> 0xFFRRGGBB. Checked against the plain formula
  * for all 65536 values of each format. */
 #define PIX565(p) ({\
 	u32 _p = (p), _u = ((_p & 0x1F) << 16) | (_p >> 11), _g = _p & 0x7E0;\
 	0xFF000000u | (_u << 3) | ((_u >> 2) & 0x00070007u) | (_g << 5) | ((_g >> 1) & 0x300u); })
-#define PIX5551(p) ({\
-	u32 _p = (p), _u = ((_p & 0x1F) << 16) | ((_p >> 10) & 0x1F), _g = _p & 0x3E0;\
-	0xFF000000u | (_u << 3) | ((_u >> 2) & 0x00070007u) | (_g << 6) | ((_g << 1) & 0x700u); })
 #define PIX4444(p) ({\
 	u32 _p = (p), _r = (_p & 0xF) << 16, _g = _p & 0xF0, _b = _p & 0xF00;\
 	0xFF000000u | _r | (_r << 4) | (_g << 8) | (_g << 4) | (_b >> 8) | (_b >> 4); })
@@ -1194,11 +1222,10 @@ static void NAME(const u32 *src, u32 *line0, unsigned int nlines)\
 }
 
 SWAP16_KERNEL(swap_565, PIX565)
-SWAP16_KERNEL(swap_5551, PIX5551)
 SWAP16_KERNEL(swap_4444, PIX4444)
 
-/* One source row (UVC_FRAME_W / 16 lines) into the slot. */
-static inline void swap_row(int fmt, const unsigned char *src, u32 *line0, unsigned int *cy)
+/* One source row (UVC_FRAME_W / 16 lines) of 565 or 4444 into the slot (cached stores, claim + write-back). */
+static inline void swap_row16(int fmt, const unsigned char *src, u32 *line0)
 {
 	const unsigned int nlines = UVC_FRAME_W / 16;
 
@@ -1206,14 +1233,8 @@ static inline void swap_row(int fmt, const unsigned char *src, u32 *line0, unsig
 	case SCE_DMACPLUS_LCDC_FORMAT_RGB565:
 		swap_565((const u32 *)src, line0, nlines);
 		break;
-	case SCE_DMACPLUS_LCDC_FORMAT_RGBA5551:
-		swap_5551((const u32 *)src, line0, nlines);
-		break;
-	case SCE_DMACPLUS_LCDC_FORMAT_RGBA4444:
-		swap_4444((const u32 *)src, line0, nlines);
-		break;
 	default:
-		uvc_swap_lines((const u32 *)src, line0, nlines, cy);
+		swap_4444((const u32 *)src, line0, nlines);
 		break;
 	}
 }
@@ -1227,29 +1248,20 @@ static inline void swap_row(int fmt, const unsigned char *src, u32 *line0, unsig
 #define NOW_US()	0u
 #endif
 
-static int nd_submit(int set, int r, unsigned char *slots, int *nsub, unsigned int *send_us)
+/* Queues ring buffer b (its request is `size` bytes of it). The caller made the buffer final (flushed). */
+static int nd_submit(int b, unsigned int size, int *nsub)
 {
-	int vb = set * UVC_FRAME_CHUNKS, ret;
-	struct UsbbdDeviceRequest *rq = &vq_req[vb + r];
+	struct UsbbdDeviceRequest *rq = &vq_req[b];
+	int ret;
 
 	if (!run) {
 		vq_abort();
 		return UVC_ERR_STOPPED;
 	}
-	if (r >= UVC_VQ_WINDOW) {
-		unsigned int tq = sceKernelGetSystemTimeLow();
-
-		ret = vq_wait(vb + r - UVC_VQ_WINDOW);
-		*send_us += sceKernelGetSystemTimeLow() - tq;
-		if (ret != 0) {
-			vq_abort();
-			return ret < 0 ? ret : FRAME_DROPPED;
-		}
-	}
 	*rq = (struct UsbbdDeviceRequest){
 		.endpoint = &endpoints[1],
-		.data = slots + (size_t)r * UVC_FRAME_STRIDE,
-		.size = r == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE,
+		.data = ring_buf(b),
+		.size = size,
 		.isControlRequest = 0,
 		.onComplete = vq_on_complete,
 		.transmitted = 0,
@@ -1258,84 +1270,111 @@ static int nd_submit(int set, int r, unsigned char *slots, int *nsub, unsigned i
 		.unused = NULL,
 		.physicalAddress = NULL
 	};
+	vq_done[b] = 0;
 	ret = sceUsbbdReqSend(rq);
 	if (ret < 0) {
 		vq_abort();
 		return ret;
 	}
-	vq_sub[vb + r] = 1;
-	vq_tail[set] = 1;
+	vq_sub[b] = 1;
+	ring_pos = (b + 1) % UVC_RING_N;
 	(*nsub)++;
 	return 0;
 }
 
 /*
- * Reads the frame at fbaddr (see fb_capturable) into the current slot set and queues it. Returns FRAME_SENT,
- * FRAME_DROPPED (nothing was sent: the stream was aborted, or the display mode changed under the read) or an
- * error.
+ * Reads the frame at fbaddr (see fb_capturable) and queues it. Returns FRAME_SENT, FRAME_DROPPED (nothing was
+ * sent: the stream was aborted, or the display mode changed under the read) or an error.
+ *
+ * The frame is converted one chunk (UVC_CHUNK_ROWS rows = one request) at a time, each into the next ring buffer,
+ * and the request is queued as soon as the chunk is written. The display address is checked once per chunk,
+ * after it was read and before its request can be queued. If the buffer's previous request is still on the
+ * wire the stream waits for it first (ring_acquire). 8888 and 5551 go through the VFPU write buffer (uncached ring,
+ * header carried in as the first carry, uvc_wb_flush() before a request is queued); 565 and 4444 keep the
+ * cached claim / write-back kernels. Their chunk's last line spills 3 words into the line behind the chunk;
+ * they are the next chunk's carry, exactly as in the 8888 path.
  */
 static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsigned int *csc_us,
 			      unsigned int *send_us)
 {
-	int set = cur_set;
-	unsigned char *slots = set_base(set);
-	u32 *w = (u32 *)slots;
 	const u32 hdr0 = UVC_PAYLOAD_HEADER_SIZE |
 			 ((UVC_STREAM_EOH | UVC_STREAM_EOF | (fid ? UVC_STREAM_FID : 0)) << 8);
 	const int bpp = fb_bpp(fmt);
-	const unsigned int lines = (UVC_FRAME_W * UVC_FRAME_H) / 16;
+	const int is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
+	/* the assembly loops: VFPU write buffer to the uncached ring */
+	const int use_asm = fmt != SCE_DMACPLUS_LCDC_FORMAT_RGB565 && fmt != SCE_DMACPLUS_LCDC_FORMAT_RGBA4444;
 	const unsigned int per_row = UVC_FRAME_W / 16;
-	const unsigned int chunk_lines = UVC_CHUNK_DATA_SIZE / 64;
+	const unsigned int chunk_lines = UVC_CHUNK_ROWS * per_row;
+	const int row_bytes = stride * bpp;
 	u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
 	const unsigned char *src = (const unsigned char *)(phys | 0x80000000u);
-	unsigned int g, row, t0 = NOW_US(), tsend0 = *send_us;
-	int nsub = 0, ret, r = 0, restarts = 0, chunk;
+	unsigned int t0 = NOW_US(), tsend0 = *send_us;
+	int nsub = 0, ret, restarts = 0, chunk;
+	u32 carry0[3] = { hdr0, 0, 0 };	/* the carry at the start of the chunk being read */
+	u32 carry1[3] = { 0, 0, 0 };	/* the carry after it, committed once the chunk is trusted */
 	static unsigned int clk_n;
+#if UVC_DEBUG
+	unsigned int cy[3] = { 0, 0, 0 };
+#endif
 
 	if (!(clk_n++ & 255))
 		clock_apply();
 
-	/* the set about to be overwritten: let its last frame leave the wire first */
-	if (vq_tail[set]) {
-		unsigned int tw = sceKernelGetSystemTimeLow();
-
-		ret = vq_wait_set(set);
-		*send_us += sceKernelGetSystemTimeLow() - tw;
-		if (ret != 0) {
-			vq_abort();
-			return ret < 0 ? ret : FRAME_DROPPED;
-		}
-	}
 	for (chunk = 0; chunk < UVC_FRAME_CHUNKS; chunk++) {
-		vq_done[set * UVC_FRAME_CHUNKS + chunk] = 0;
-		vq_sub[set * UVC_FRAME_CHUNKS + chunk] = 0;
-	}
+		const unsigned int row0 = (unsigned int)chunk * UVC_CHUNK_ROWS;
+		const int b = ring_pos;
+		u32 *cb = (u32 *)ring_buf(b);
 
-	cache_claim(w);
-	w[0] = hdr0;
-	w[1] = 0;
-	w[2] = 0;
-	for (row = 0; row < UVC_FRAME_H; row++) {
-		unsigned int sr = UVC_FRAME_H - 1 - row;
+		/* the only place the stream sleeps: the buffer's last request must have left the wire */
+		ret = ring_acquire(b, send_us);
+		if (ret != 0)
+			return ret < 0 ? ret : FRAME_DROPPED;
+
+		if (use_asm) {
+			struct uvc_swap_job job = {
+				.src = (const u32 *)(src + (size_t)(UVC_FRAME_H - 1 - row0) * (unsigned int)row_bytes),
+				.step = -row_bytes,
+				.dst = UNCACHED(cb),
+				.nrows = UVC_CHUNK_ROWS,
+				.carry = { carry0[0], carry0[1], carry0[2] },
+			};
+
+			if (is5551)
+				uvc_swap5551_vfpu(&job);
+			else
+				uvc_swap_rows(&job);
+			carry1[0] = job.carry[0];
+			carry1[1] = job.carry[1];
+			carry1[2] = job.carry[2];
 #if UVC_DEBUG
-		unsigned int cy[3] = { 0, 0, 0 };
-
-		swap_row(fmt, src + (size_t)sr * (unsigned int)stride * bpp, w + (size_t)row * per_row * 16, cy);
-		nd_cy_load += cy[0];	/* claim + first half-line loads: the VRAM miss */
-		nd_cy_alu += cy[1];
-		nd_cy_wb += cy[2];
-#else
-		swap_row(fmt, src + (size_t)sr * (unsigned int)stride * bpp, w + (size_t)row * per_row * 16, NULL);
+			cy[0] += job.cy[0];	/* loads (the VRAM miss) */
+			cy[1] += job.cy[1];	/* conversion, register moves (8888: and the other 8 loads) */
+			cy[2] += job.cy[2];	/* the quad stores: write buffer stalls */
 #endif
-		g = (row + 1) * per_row;	/* lines done once this row is */
+		} else {
+			u32 *spill = cb + chunk_lines * 16;	/* the line behind the chunk */
+			unsigned int row;
+
+			cache_claim(cb);
+			cb[0] = carry0[0];
+			cb[1] = carry0[1];
+			cb[2] = carry0[2];
+			for (row = 0; row < UVC_CHUNK_ROWS; row++)
+				swap_row16(fmt, src + (size_t)(UVC_FRAME_H - 1 - (row0 + row)) * (unsigned int)row_bytes,
+					   cb + (size_t)row * per_row * 16);
+			carry1[0] = spill[0];
+			carry1[1] = spill[1];
+			carry1[2] = spill[2];
+			cache_wbinv(spill);
+		}
 		/*
-		 * Follow the display. The row just read is only trusted if the display address is still the one
-		 * the row was read from: the game redraws the buffer it has just flipped away from, so a row
-		 * read after a flip may be half redrawn (the bars and mixed bands of the captures). On a flip the
-		 * new front buffer is a complete frame and stays one for at least a frame period, so: before
-		 * anything was queued, start the frame over from it; afterwards, re-read this row from it (a
-		 * seam between two consecutive frames, like any unsynchronised capture, but never garbage). The
-		 * check comes before the row's request can be queued.
+		 * Follow the display. The chunk just read is only trusted if the display address is still the one
+		 * it was read from: the game redraws the buffer it has just flipped away from, so rows read after a
+		 * flip may be half redrawn (the bars and mixed bands of the captures). On a flip the new front
+		 * buffer is a complete frame and stays one for at least a frame period, so: before anything was
+		 * queued, start the frame over from it; afterwards, re-read this chunk from it (a seam between two
+		 * consecutive frames, like any unsynchronised capture, but never garbage). The check comes before
+		 * the chunk's request can be queued.
 		 */
 		{
 			u32 now = (u32)(uintptr_t)sceDmacplusLcdcGetBaseAddr() & 0x1fffffffu;
@@ -1353,42 +1392,50 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 				if (nsub == 0 && restarts < 2) {
 					restarts++;
 					nd_restarts++;
-					cache_claim(w);
-					w[0] = hdr0;
-					w[1] = 0;
-					w[2] = 0;
-					row = (unsigned int)-1;	/* the loop's row++ lands on row 0 */
+					carry0[0] = hdr0;
+					carry0[1] = carry0[2] = 0;
+					chunk = -1;	/* the loop's chunk++ lands on chunk 0 */
 				} else {
-					row--;	/* the loop's row++ lands on this row again */
+					chunk--;	/* re-read this chunk; carry0 is still its start carry */
 				}
+				if (use_asm)
+					uvc_wb_flush();
 				continue;
 			}
 		}
-		/* Never sleep while the framebuffer is being read. The first UVC_VQ_WINDOW requests are queued
-		 * as they complete (that never waits), the rest after the read. */
-		if (r < UVC_FRAME_CHUNKS - 1 && g == chunk_lines * (unsigned int)(r + 1)) {
-			if (r < UVC_VQ_WINDOW) {
-				ret = nd_submit(set, r, slots, &nsub, send_us);
-				if (ret != 0)
-					return ret;
-			}
-			r++;
+		carry0[0] = carry1[0];
+		carry0[1] = carry1[1];
+		carry0[2] = carry1[2];
+		if (chunk == UVC_FRAME_CHUNKS - 1 && use_asm) {
+			/* the last pixels' carry: words 0..2 of the line behind the frame (the C kernels spilled it) */
+			volatile u32 *tail = UNCACHED(cb) + (size_t)chunk_lines * 16;
+
+			tail[0] = carry0[0];
+			tail[1] = carry0[1];
+			tail[2] = carry0[2];
 		}
-	}
-	cache_wbinv(w + lines * 16);
-	for (r = r < UVC_VQ_WINDOW ? r : UVC_VQ_WINDOW; r < UVC_FRAME_CHUNKS; r++) {
-		ret = nd_submit(set, r, slots, &nsub, send_us);
+		if (use_asm)
+			uvc_wb_flush();
+		ret = nd_submit(b, chunk == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE, &nsub);
 		if (ret != 0)
 			return ret;
 	}
 	nd_swap_us += NOW_US() - t0 - (*send_us - tsend0);
+#if UVC_DEBUG
+	if (use_asm) {
+		nd_asm_us[is5551] += NOW_US() - t0 - (*send_us - tsend0);
+		nd_cy[is5551][0] += cy[0];
+		nd_cy[is5551][1] += cy[1];
+		nd_cy[is5551][2] += cy[2];
+	}
+#endif
 	*csc_us += NOW_US() - t0 - (*send_us - tsend0);
 	nd_frames[fmt]++;
-	cur_set ^= 1;
 	return FRAME_SENT;
 torn:
 	/* the display mode changed under the read: the frame is not sent */
-	cache_wbinv(w + lines * 16);
+	if (use_asm)
+		uvc_wb_flush();
 	vq_abort();
 	nd_torn++;
 	return FRAME_DROPPED;
@@ -1396,9 +1443,9 @@ torn:
 
 /*
  * Nothing to capture (HOME menu: impose shows it from its own 5551 buffer in main RAM, display layer 0; a game
- * drawing into main RAM; a mode this path cannot read). That buffer is not read at all. The last captured frame
- * (the other slot set) is sent again at a low rate, so the host's stream stays alive, without any copy or
- * conversion, until the display is capturable again.
+ * drawing into main RAM; a mode this path cannot read). That buffer is not read at all. There is no stored frame
+ * to repeat, so a black frame is sent at a low rate instead, so the host's stream stays alive until the display
+ * is capturable again. It is built in the ring buffers like any other frame.
  */
 #define HOLD_DELAY_US	100000
 
@@ -1406,31 +1453,29 @@ static int hold_frame(int fid, unsigned int *send_us)
 {
 	const u32 hdr0 = UVC_PAYLOAD_HEADER_SIZE |
 			 ((UVC_STREAM_EOH | UVC_STREAM_EOF | (fid ? UVC_STREAM_FID : 0)) << 8);
-	int set = cur_set ^ 1;
-	unsigned char *slots = set_base(set);
-	int vb = set * UVC_FRAME_CHUNKS, r, nsub = 0, ret;
-	u32 *h = (u32 *)slots;
+	int c, nsub = 0, ret;
 
 	sceKernelDelayThread(HOLD_DELAY_US);
 	if (!run)
 		return UVC_ERR_STOPPED;
-	if (vq_tail[set]) {
-		ret = vq_wait_set(set);
-		if (ret != 0) {
-			vq_abort();
+	for (c = 0; c < UVC_FRAME_CHUNKS; c++) {
+		const int b = ring_pos;
+		const unsigned int size = c == UVC_FRAME_CHUNKS - 1 ? UVC_CHUNK_SIZE : UVC_FRAME_STRIDE;
+		u32 *p = (u32 *)ring_buf(b);
+		unsigned int i;
+
+		ret = ring_acquire(b, send_us);
+		if (ret != 0)
 			return ret < 0 ? ret : 0;
+		for (i = 0; i < size / 4; i++)
+			p[i] = 0xFF000000u;
+		if (c == 0) {
+			p[0] = hdr0;
+			p[1] = 0;
+			p[2] = 0;
 		}
-	}
-	for (r = 0; r < UVC_FRAME_CHUNKS; r++) {
-		vq_done[vb + r] = 0;
-		vq_sub[vb + r] = 0;
-	}
-	h[0] = hdr0;
-	h[1] = 0;
-	h[2] = 0;
-	sceKernelDcacheWritebackInvalidateRange(slots, 64);
-	for (r = 0; r < UVC_FRAME_CHUNKS; r++) {
-		ret = nd_submit(set, r, slots, &nsub, send_us);
+		sceKernelDcacheWritebackInvalidateRange(p, UVC_BUF_SIZE);
+		ret = nd_submit(b, size, &nsub);
 		if (ret != 0)
 			return ret == FRAME_DROPPED ? 0 : ret;
 	}
@@ -1532,7 +1577,7 @@ static void uvc_teardown(struct uvc_state *st)
 		ret = sceUsbbdUnregister(&usb_driver);
 		LOG("sceUsbbdUnregister: 0x%08X\n", ret);
 	}
-	slots_free();
+	ring_free();
 	if (st->audio_ring_allocated)
 		audio_ring_free();
 	if (st->evflag_created) {
@@ -1633,9 +1678,8 @@ static int uvc_run(struct uvc_state *st)
 		return ret;
 	st->audio_ring_allocated = 1;
 	LOGNOW("uvc_run: audio ring allocated\n");
-	if (slots_alloc() < 0)
+	if (ring_alloc() < 0)
 		return -1;
-	cur_set = 0;
 
 	log_flush();	/* everything so far on disk before the audio setup */
 	ret = audio_usb_start();
@@ -1772,12 +1816,19 @@ static int uvc_run(struct uvc_state *st)
 					LOG("  video: cpu %d MHz bus %d MHz; pixel loop %uus per captured frame; captured %u (8888 %u, 565 %u, 5551 %u, 4444 %u), held %u; flips followed %u (restarted %u), dropped (mode change) %u\n",
 					    clock_cpu, clock_bus, cap ? nd_swap_us / cap : 0, cap, nd_frames[0], nd_frames[1],
 					    nd_frames[2], nd_frames[3], nd_held, nd_flips, nd_restarts, nd_torn);
-					if (nd_frames[0])
-						LOG("  8888 loop (COP0 count per frame): first 8 loads %u, rest of line %u, write-back %u; count per us %u\n",
-						    nd_cy_load / nd_frames[0], nd_cy_alu / nd_frames[0], nd_cy_wb / nd_frames[0],
-						    (nd_cy_load + nd_cy_alu + nd_cy_wb) / (nd_swap_us ? nd_swap_us : 1));
+					for (int k = 0; k < 2; k++) {
+						/* nd_frames index: 0 is 8888, 2 is 5551 */
+						unsigned int f = nd_frames[k * 2];
+
+						if (f)
+							LOG("  %s loop: %uus per frame; COP0 count per frame: loads %u, convert %u, sv.q,wb %u; count per us %u\n",
+							    k ? "5551" : "8888", nd_asm_us[k] / f, nd_cy[k][0] / f,
+							    nd_cy[k][1] / f, nd_cy[k][2] / f,
+							    (nd_cy[k][0] + nd_cy[k][1] + nd_cy[k][2]) / (nd_asm_us[k] ? nd_asm_us[k] : 1));
+					}
 					nd_swap_us = nd_flips = nd_restarts = nd_torn = nd_held = 0;
-					nd_cy_load = nd_cy_alu = nd_cy_wb = 0;
+					memset(nd_asm_us, 0, sizeof(nd_asm_us));
+					memset(nd_cy, 0, sizeof(nd_cy));
 					memset(nd_frames, 0, sizeof(nd_frames));
 					LOG("Host/frame us: interval %u | send_frame %u | vblank wait %u | loop other %u\n", iv, fr, vb,
 					    iv > fr + vb ? iv - fr - vb : 0);

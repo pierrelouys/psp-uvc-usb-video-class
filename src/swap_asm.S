@@ -1,33 +1,51 @@
 /*
- * swap_asm.S - the 8888 pixel loop of the direct VRAM path, hand written (not compiled, so the compiler cannot reschedule it).
+ * swap_asm.S - the 8888 and 5551 pixel loops of the direct VRAM path, hand written (not compiled, so the compiler cannot reschedule it).
  *
- *   void uvc_swap_lines(const u32 *src, u32 *line0, unsigned int nlines, unsigned int *cy);
+ *   void uvc_swap_rows(struct uvc_swap_job *job);        struct layout below, must match main.c
+ *   unsigned int uvc_wb_flush(void);                     drains the VFPU write buffer
  *
- * For each of nlines 64-byte lines L (src line L = 16 pixels RGBA8888 = 0xAABBGGRR, read from VRAM):
- *   - cache 0x18 (create dirty exclusive) on dst line L + 1: claimed without reading it,
- *   - out word k of the line = 0xFFRRGGBB, stored at byte 12 + 4 k of dst line L (the pixel stream starts
- *     12 bytes into the slot, behind the UVC header, so the last 3 pixels spill into words 0..2 of line L + 1),
- *   - cache 0x1B (hit writeback-invalidate) on dst line L, which is complete by then.
- * src and line0 must be 64-byte aligned. line0 is the slot's dst line, cached address. Same contract as the C loop
- * it replaces (capture_frame in main.c); the caller does the flip check, the USB submits and the header.
+ * The converted pixels leave through the VFPU write buffer: sv.q ..., wb to the UNCACHED alias of the slot. That
+ * path is a separate bus master (errata: "VFPU write buffer"), so the CPU's load/store unit and the D-cache are
+ * not involved: no cache claim (0x18), no write-back (0x1B), no dirty line for the next VRAM miss to queue
+ * behind, and nothing of the slot ever sits in the D-cache. The destination is never read.
  *
- * The swap is two ALU instructions per pixel, not three:
+ * Stream layout. The pixel stream starts 12 bytes into the slot (behind the UVC header), so a 16-byte quad is
+ * out of phase with the 4-pixel groups. Source line L (16 pixels p0..p15, already swapped to 0xFFRRGGBB) fills
+ *     quad 0 = [c0 c1 c2 p0]   quad 1 = [p1..p4]   quad 2 = [p5..p8]   quad 3 = [p9..p12]
+ * of output line L (64 bytes), where c0..c2 are p13..p15 of the previous line: the carry. It lives in s5..s7
+ * between lines, rows and calls (job->carry). The very first carry of a frame is the 12-byte UVC header
+ * {hdr0, 0, 0}, so the header goes out through the same quads and the cached header write is not needed.
+ * After the last line of the frame the caller stores the final carry at words 0..2 of the line behind it.
+ *
+ * Per line: 16 loads (the only VRAM access; the first one can miss, the rest hit its 64-byte line), then per
+ * pixel ins + wsbw + mtv, so 64 slots, + 4 sv.q,wb + vnop + 5 loop slots. The swap is two ALU instructions:
  *     ins   v1, x, 8, 24     v1 = (v1 & 0xFF) | (x << 8)      v1 bits 7..0 are 0xFF and nothing else writes them
  *     wsbw  x, v1            0xBBGGRRFF -> 0xFFRRGGBB
- * x = 0xAABBGGRR gives v1 = 0xBBGGRRFF: red and blue swapped, source alpha dropped, 0xFF alpha from v1's low byte.
- * (The old chain was wsbw, rotr 8, or 0xFF000000. A search over every 2-op form of the Allegrex integer ops found
- * this one; it is bit-identical to the old result for all inputs.)
+ * x = 0xAABBGGRR gives 0xFFRRGGBB: red and blue swapped, source alpha dropped, 0xFF alpha from v1's low byte.
+ * Two pixels are interleaved through two work registers (v0, v1) so no ALU result is used by the next instruction.
+ * VFPU registers: M000. c000 = s000..s003 (quad 0), c010 (quad 1), c020 (quad 2), c030 (quad 3). mtv moves the
+ * raw bit pattern (no float conversion), sv.q stores it as is.
  *
- * Schedule, per line (hardware notes: cpu/pipeline, cpu/memory):
- *   - the eight loads of a half line go first, back to back. Only the first can miss; the others hit its line.
- *     Every consumer is at least 8 instructions behind its load (load-use latency is 3).
- *   - then ins, wsbw, sw per word: exactly three instructions between stores, which is what a store needs
- *     (back-to-back sw cost ~2.9 cycles each, so the two ALU instructions between them hide it completely).
- *   - a load right after a store waits ~2 cycles; the line counter decrement sits between the two halves.
- *   - 4 instructions per pixel, 64 per line, plus the two cache ops and the loop branch.
- * Registers: a0 src, a1 dst line, a2 lines left, a3 cy (debug), v1 swap work register, t0..t7 data.
- * Debug build (UVC_DEBUG): cy[0] += claim + first half loads, cy[1] += rest of the line, cy[2] += write-back,
- * all in COP0 Count ticks (cy is overwritten, not added to; the caller sums). Uses and saves s0..s4.
+ * Errata (VFPU 2.2, 2.4), the reasons for the instruction order:
+ *   - after sv.q,wb the next VFPU instruction that writes a register file must be preceded by a vnop (the write
+ *     buffer may be full and its stall is not honoured). The only VFPU writers here are the mtv of the next line,
+ *     so a vnop follows the last sv.q of every line.
+ *   - lv.s / lv.q after sv.q,wb need a vsync2. There is no lv anywhere: the source is read with CPU lw.
+ *   - the write buffer is 8 entries deep; a line puts 4 in, and they drain while the next line's loads (the
+ *     VRAM miss) run. If it is full, sv.q,wb stalls the pipeline; the debug counter cy[2] shows how much.
+ *
+ * struct uvc_swap_job (offsets used below):
+ *    0 src      (const u32 *)  VRAM address of the first source row's first line (64-byte aligned)
+ *    4 step     (int)          bytes from one source row to the next one (negative: the picture is sent flipped)
+ *    8 dst      (u32 *)        UNCACHED alias of output line 0 of the first row (64-byte aligned)
+ *   12 nrows    (unsigned)     rows (30 lines of 16 pixels each) to convert
+ *   16 carry[3] (u32)          in: carry words c0..c2; out: the carry after the last line
+ *   28 cy[3]    (u32)          out, debug build only: COP0 Count ticks of the phases of all the lines:
+ *                                cy[0] the first 8 loads (the VRAM miss), cy[1] the swap + mtv + the other 8
+ *                                loads, cy[2] the 4 sv.q,wb + vnop (the stalls of a full write buffer)
+ *
+ * Registers: a0 job/src line, a1 step, a2 dst, a3 rows left, v0/v1 swap work regs, t0..t7 data, s3 lines left
+ * in the row, s4 first line of the row, s5..s7 carry. Debug: s0..s2 phase sums, t8/t9 timer samples.
  */
 	.set	noreorder
 	.set	nomacro
@@ -35,29 +53,42 @@
 
 	.text
 	.align	6
-	.globl	uvc_swap_lines
-	.type	uvc_swap_lines, @function
-	.ent	uvc_swap_lines
-uvc_swap_lines:
-#if UVC_DEBUG
-	addiu	$sp, $sp, -24
+	.globl	uvc_swap_rows
+	.type	uvc_swap_rows, @function
+	.ent	uvc_swap_rows
+uvc_swap_rows:
+	addiu	$sp, $sp, -40
 	sw	$s0, 0($sp)
 	sw	$s1, 4($sp)
 	sw	$s2, 8($sp)
 	sw	$s3, 12($sp)
 	sw	$s4, 16($sp)
+	sw	$s5, 20($sp)
+	sw	$s6, 24($sp)
+	sw	$s7, 28($sp)
+	sw	$a0, 32($sp)		# the job, for the results
+	lw	$s4, 0($a0)		# first line of the first row
+	lw	$a1, 4($a0)
+	lw	$a2, 8($a0)
+	lw	$a3, 12($a0)
+	lw	$s5, 16($a0)
+	lw	$s6, 20($a0)
+	lw	$s7, 24($a0)
 	addu	$s0, $zero, $zero
 	addu	$s1, $zero, $zero
 	addu	$s2, $zero, $zero
-#endif
-	beq	$a2, $zero, 9f
-	addiu	$v1, $zero, 255		# v1 low byte = 0xFF for the whole call
+	addiu	$v0, $zero, 255		# low byte 0xFF in both work registers for the whole call
+	beq	$a3, $zero, 9f
+	addiu	$v1, $zero, 255
 
-1:
+2:					# one source row
+	addu	$a0, $s4, $zero
+	addiu	$s3, $zero, 30
+
+1:					# one source line of 16 pixels
 #if UVC_DEBUG
-	mfc0	$t8, $9		# c0
+	mfc0	$t8, $9			# c0
 #endif
-	cache	0x18, 64($a1)		# claim the next dst line (create dirty exclusive, no read)
 	lw	$t0, 0($a0)
 	lw	$t1, 4($a0)
 	lw	$t2, 8($a0)
@@ -67,33 +98,37 @@ uvc_swap_lines:
 	lw	$t6, 24($a0)
 	lw	$t7, 28($a0)
 #if UVC_DEBUG
-	mfc0	$t9, $9		# c1
+	mfc0	$t9, $9			# c1
+	subu	$t8, $t9, $t8
+	addu	$s0, $s0, $t8
 #endif
+	mtv	$s5, S000		# carry: words 0..2 of the line (behind the vnop of the previous line)
+	mtv	$s6, S001
+	mtv	$s7, S002
 	ins	$v1, $t0, 8, 24
+	ins	$v0, $t1, 8, 24
 	wsbw	$t0, $v1
-	sw	$t0, 12($a1)		# word 0
-	ins	$v1, $t1, 8, 24
-	wsbw	$t1, $v1
-	sw	$t1, 16($a1)		# word 1
+	wsbw	$t1, $v0
+	mtv	$t0, S003		# p0
+	mtv	$t1, S010		# p1
 	ins	$v1, $t2, 8, 24
+	ins	$v0, $t3, 8, 24
 	wsbw	$t2, $v1
-	sw	$t2, 20($a1)		# word 2
-	ins	$v1, $t3, 8, 24
-	wsbw	$t3, $v1
-	sw	$t3, 24($a1)		# word 3
+	wsbw	$t3, $v0
+	mtv	$t2, S011		# p2
+	mtv	$t3, S012		# p3
 	ins	$v1, $t4, 8, 24
+	ins	$v0, $t5, 8, 24
 	wsbw	$t4, $v1
-	sw	$t4, 28($a1)		# word 4
-	ins	$v1, $t5, 8, 24
-	wsbw	$t5, $v1
-	sw	$t5, 32($a1)		# word 5
+	wsbw	$t5, $v0
+	mtv	$t4, S013		# p4
+	mtv	$t5, S020		# p5
 	ins	$v1, $t6, 8, 24
+	ins	$v0, $t7, 8, 24
 	wsbw	$t6, $v1
-	sw	$t6, 36($a1)		# word 6
-	ins	$v1, $t7, 8, 24
-	wsbw	$t7, $v1
-	sw	$t7, 40($a1)		# word 7
-	addiu	$a2, $a2, -1		# between the last store and the next loads
+	wsbw	$t7, $v0
+	mtv	$t6, S021		# p6
+	mtv	$t7, S022		# p7
 	lw	$t0, 32($a0)
 	lw	$t1, 36($a0)
 	lw	$t2, 40($a0)
@@ -103,60 +138,338 @@ uvc_swap_lines:
 	lw	$t6, 56($a0)
 	lw	$t7, 60($a0)
 	ins	$v1, $t0, 8, 24
+	ins	$v0, $t1, 8, 24
 	wsbw	$t0, $v1
-	sw	$t0, 44($a1)		# word 8
-	ins	$v1, $t1, 8, 24
-	wsbw	$t1, $v1
-	sw	$t1, 48($a1)		# word 9
+	wsbw	$t1, $v0
+	mtv	$t0, S023		# p8
+	mtv	$t1, S030		# p9
 	ins	$v1, $t2, 8, 24
+	ins	$v0, $t3, 8, 24
 	wsbw	$t2, $v1
-	sw	$t2, 52($a1)		# word 10
-	ins	$v1, $t3, 8, 24
-	wsbw	$t3, $v1
-	sw	$t3, 56($a1)		# word 11
+	wsbw	$t3, $v0
+	mtv	$t2, S031		# p10
+	mtv	$t3, S032		# p11
 	ins	$v1, $t4, 8, 24
+	ins	$v0, $t5, 8, 24
 	wsbw	$t4, $v1
-	sw	$t4, 60($a1)		# word 12
-	ins	$v1, $t5, 8, 24
-	wsbw	$t5, $v1
-	sw	$t5, 64($a1)		# word 13
+	wsbw	$s5, $v0		# p13 -> carry (its mtv already happened at the top of this line)
+	mtv	$t4, S033		# p12
 	ins	$v1, $t6, 8, 24
-	wsbw	$t6, $v1
-	sw	$t6, 68($a1)		# word 14
-	ins	$v1, $t7, 8, 24
-	wsbw	$t7, $v1
-	sw	$t7, 72($a1)		# word 15
+	ins	$v0, $t7, 8, 24
+	wsbw	$s6, $v1		# p14 -> carry
+	wsbw	$s7, $v0		# p15 -> carry
 #if UVC_DEBUG
-	mfc0	$v0, $9		# c2
-#endif
-	cache	0x1B, 0($a1)		# write back + invalidate this line
-#if UVC_DEBUG
-	mfc0	$s3, $9		# c3
-	subu	$s4, $t9, $t8
-	subu	$t9, $v0, $t9
-	subu	$v0, $s3, $v0
-	addu	$s0, $s0, $s4
+	mfc0	$t8, $9			# c2
+	subu	$t9, $t8, $t9
 	addu	$s1, $s1, $t9
-	addu	$s2, $s2, $v0
+#endif
+	addiu	$s3, $s3, -1
+	sv.q	C000, 0($a2), wb	# output line, 4 quads, through the VFPU write buffer
+	sv.q	C010, 16($a2), wb
+	sv.q	C020, 32($a2), wb
+	sv.q	C030, 48($a2), wb
+	vnop				# errata: before the next VFPU instruction that writes a register
+#if UVC_DEBUG
+	mfc0	$t9, $9			# c3
+	subu	$t8, $t9, $t8
+	addu	$s2, $s2, $t8
 #endif
 	addiu	$a0, $a0, 64
-	bne	$a2, $zero, 1b
-	addiu	$a1, $a1, 64		# delay slot
+	bne	$s3, $zero, 1b
+	addiu	$a2, $a2, 64		# delay slot
+
+	addiu	$a3, $a3, -1
+	addu	$s4, $s4, $a1
+	bne	$a3, $zero, 2b
+	nop
+
 9:
+	lw	$a0, 32($sp)
+	sw	$s5, 16($a0)		# carry out
+	sw	$s6, 20($a0)
+	sw	$s7, 24($a0)
 #if UVC_DEBUG
-	sw	$s0, 0($a3)
-	sw	$s1, 4($a3)
-	sw	$s2, 8($a3)
+	sw	$s0, 28($a0)
+	sw	$s1, 32($a0)
+	sw	$s2, 36($a0)
+#endif
+	lw	$s0, 0($sp)
+	lw	$s1, 4($sp)
+	lw	$s2, 8($sp)
+	lw	$s3, 12($sp)
+	lw	$s4, 16($sp)
+	lw	$s5, 20($sp)
+	lw	$s6, 24($sp)
+	lw	$s7, 28($sp)
+	jr	$ra
+	addiu	$sp, $sp, 40		# delay slot
+	.end	uvc_swap_rows
+	.size	uvc_swap_rows, .-uvc_swap_rows
+
+/*
+ *   void uvc_swap5551_vfpu(struct uvc_swap_job *job);    5551 again, converted in the VFPU, 4 pixels per op
+ *
+ * Same job, quads, carry and errata rules as uvc_swap_rows. Per source word pair:
+ *     and      drops both alpha bits of a source word, mtv (one per TWO pixels)
+ *     vus2i.p  4 pixels -> 4 lanes p << 15
+ *     F0 = p, F5 = floor(p / 32), F10 = floor(p / 1024)     (vi2f with a scale, vf2id, vi2f)
+ *     R = F0 - 32 F5, G = F5 - 32 F10, B = F10; each * 8.25, vf2iz scale 23 (= bit replication, exact)
+ *     vi2uc.q  one finished 0xFFRRGGBB pixel, read as a ROW of the group's matrix (the transpose is free),
+ *              written straight into its place in the output quads or the carry.
+ * M0 output quads. M1..M4 one per group: columns B, G, R, 0x7F800000 (alpha). M5 temporaries, M6 source words,
+ * S700 = 32.0, S701 = 8.25, S720..S722 carry. The 4 groups run in lockstep to cover the VFPU latencies.
+ * Debug: cy[0] loads + and + mtv, cy[1] conversion, cy[2] sv.q,wb + vnop.
+ * Checked on the device against the C formula for all 65536 pixel values.
+ */
+	.align	6
+	.globl	uvc_swap5551_vfpu
+	.type	uvc_swap5551_vfpu, @function
+	.ent	uvc_swap5551_vfpu
+uvc_swap5551_vfpu:
+	addiu	$sp, $sp, -32
+	sw	$s0, 0($sp)
+	sw	$s1, 4($sp)
+	sw	$s2, 8($sp)
+	sw	$s3, 12($sp)
+	sw	$s4, 16($sp)
+	sw	$a0, 24($sp)
+	lw	$s4, 0($a0)
+	lw	$a1, 4($a0)
+	lw	$a2, 8($a0)
+	lw	$a3, 12($a0)
+	lw	$t0, 16($a0)
+	lw	$t1, 20($a0)
+	lw	$t2, 24($a0)
+	mtv	$t0, S720	# carry
+	mtv	$t1, S721	# carry
+	mtv	$t2, S722	# carry
+	addu	$s0, $zero, $zero
+	addu	$s1, $zero, $zero
+	addu	$s2, $zero, $zero
+	lui	$t0, 0x4200
+	mtv	$t0, S700	# 32.0
+	lui	$t0, 0x4104
+	mtv	$t0, S701	# 8.25
+	lui	$t0, 0x7F80	# 255 << 23
+	mtv	$t0, S130
+	mtv	$t0, S131
+	mtv	$t0, S132
+	mtv	$t0, S133
+	mtv	$t0, S230
+	mtv	$t0, S231
+	mtv	$t0, S232
+	mtv	$t0, S233
+	mtv	$t0, S330
+	mtv	$t0, S331
+	mtv	$t0, S332
+	mtv	$t0, S333
+	mtv	$t0, S430
+	mtv	$t0, S431
+	mtv	$t0, S432
+	mtv	$t0, S433
+	lui	$at, 0x7FFF
+	beq	$a3, $zero, 9f
+	ori	$at, $at, 0x7FFF	# delay slot
+
+2:
+	addu	$a0, $s4, $zero
+	addiu	$s3, $zero, 30
+
+1:
+#if UVC_DEBUG
+	mfc0	$t8, $9
+#endif
+	lw	$t0, 0($a0)
+	lw	$t1, 4($a0)
+	lw	$t2, 8($a0)
+	lw	$t3, 12($a0)
+	lw	$t4, 16($a0)
+	lw	$t5, 20($a0)
+	lw	$t6, 24($a0)
+	lw	$t7, 28($a0)
+	and	$t0, $t0, $at
+	and	$t1, $t1, $at
+	and	$t2, $t2, $at
+	and	$t3, $t3, $at
+	and	$t4, $t4, $at
+	and	$t5, $t5, $at
+	and	$t6, $t6, $at
+	and	$t7, $t7, $at
+	vmov.t	C000, C720	# carry -> words 0..2 of the line (behind the vnop)
+	mtv	$t0, S600
+	mtv	$t1, S601
+	mtv	$t2, S602
+	mtv	$t3, S603
+	mtv	$t4, S610
+	mtv	$t5, S611
+	mtv	$t6, S612
+	mtv	$t7, S613
+#if UVC_DEBUG
+	mfc0	$t9, $9
+	subu	$t8, $t9, $t8
+	addu	$s0, $s0, $t8
+#endif
+	vus2i.p	C500, C600
+	vus2i.p	C510, C602
+	vus2i.p	C520, C610
+	vus2i.p	C530, C612
+	vi2f.q	C120, C500, 15
+	vi2f.q	C220, C510, 15
+	vi2f.q	C320, C520, 15
+	vi2f.q	C420, C530, 15
+	vi2f.q	C110, C500, 20
+	vi2f.q	C210, C510, 20
+	vi2f.q	C310, C520, 20
+	vi2f.q	C410, C530, 20
+	vi2f.q	C100, C500, 25
+	vi2f.q	C200, C510, 25
+	vi2f.q	C300, C520, 25
+	vi2f.q	C400, C530, 25
+	vf2id.q	C110, C110, 0
+	vf2id.q	C210, C210, 0
+	vf2id.q	C310, C310, 0
+	vf2id.q	C410, C410, 0
+	vf2id.q	C100, C100, 0
+	vf2id.q	C200, C200, 0
+	vf2id.q	C300, C300, 0
+	vf2id.q	C400, C400, 0
+	vi2f.q	C110, C110, 0
+	vi2f.q	C210, C210, 0
+	vi2f.q	C310, C310, 0
+	vi2f.q	C410, C410, 0
+	vi2f.q	C100, C100, 0
+	vi2f.q	C200, C200, 0
+	vi2f.q	C300, C300, 0
+	vi2f.q	C400, C400, 0
+	vscl.q	C500, C110, S700
+	vscl.q	C510, C210, S700
+	vscl.q	C520, C310, S700
+	vscl.q	C530, C410, S700
+	vsub.q	C120, C120, C500
+	vsub.q	C220, C220, C510
+	vsub.q	C320, C320, C520
+	vsub.q	C420, C420, C530
+	vscl.q	C500, C100, S700
+	vscl.q	C510, C200, S700
+	vscl.q	C520, C300, S700
+	vscl.q	C530, C400, S700
+	vsub.q	C110, C110, C500
+	vsub.q	C210, C210, C510
+	vsub.q	C310, C310, C520
+	vsub.q	C410, C410, C530
+	vscl.q	C100, C100, S701
+	vscl.q	C200, C200, S701
+	vscl.q	C300, C300, S701
+	vscl.q	C400, C400, S701
+	vscl.q	C110, C110, S701
+	vscl.q	C210, C210, S701
+	vscl.q	C310, C310, S701
+	vscl.q	C410, C410, S701
+	vscl.q	C120, C120, S701
+	vscl.q	C220, C220, S701
+	vscl.q	C320, C320, S701
+	vscl.q	C420, C420, S701
+	vf2iz.q	C100, C100, 23
+	vf2iz.q	C200, C200, 23
+	vf2iz.q	C300, C300, 23
+	vf2iz.q	C400, C400, 23
+	vf2iz.q	C110, C110, 23
+	vf2iz.q	C210, C210, 23
+	vf2iz.q	C310, C310, 23
+	vf2iz.q	C410, C410, 23
+	vf2iz.q	C120, C120, 23
+	vf2iz.q	C220, C220, 23
+	vf2iz.q	C320, C320, 23
+	vf2iz.q	C420, C420, 23
+	vi2uc.q	S003, R100	# p0
+	vi2uc.q	S010, R101	# p1
+	vi2uc.q	S011, R102	# p2
+	vi2uc.q	S012, R103	# p3
+	vi2uc.q	S013, R200	# p4
+	vi2uc.q	S020, R201	# p5
+	vi2uc.q	S021, R202	# p6
+	vi2uc.q	S022, R203	# p7
+	vi2uc.q	S023, R300	# p8
+	vi2uc.q	S030, R301	# p9
+	vi2uc.q	S031, R302	# p10
+	vi2uc.q	S032, R303	# p11
+	vi2uc.q	S033, R400	# p12
+	vi2uc.q	S720, R401	# p13
+	vi2uc.q	S721, R402	# p14
+	vi2uc.q	S722, R403	# p15
+#if UVC_DEBUG
+	mfc0	$t8, $9
+	subu	$t9, $t8, $t9
+	addu	$s1, $s1, $t9
+#endif
+	addiu	$s3, $s3, -1
+	sv.q	C000, 0($a2), wb
+	sv.q	C010, 16($a2), wb
+	sv.q	C020, 32($a2), wb
+	sv.q	C030, 48($a2), wb
+	vnop	# errata: before the next VFPU register write
+#if UVC_DEBUG
+	mfc0	$t9, $9
+	subu	$t8, $t9, $t8
+	addu	$s2, $s2, $t8
+#endif
+	addiu	$a0, $a0, 32
+	bne	$s3, $zero, 1b
+	addiu	$a2, $a2, 64	# delay slot
+
+	addiu	$a3, $a3, -1
+	addu	$s4, $s4, $a1
+	bne	$a3, $zero, 2b
+	nop
+
+9:
+	lw	$a0, 24($sp)
+	mfv	$t0, S720
+	mfv	$t1, S721
+	mfv	$t2, S722
+	sw	$t0, 16($a0)	# carry out
+	sw	$t1, 20($a0)	# carry out
+	sw	$t2, 24($a0)	# carry out
+#if UVC_DEBUG
+	sw	$s0, 28($a0)
+	sw	$s1, 32($a0)
+	sw	$s2, 36($a0)
+#endif
 	lw	$s0, 0($sp)
 	lw	$s1, 4($sp)
 	lw	$s2, 8($sp)
 	lw	$s3, 12($sp)
 	lw	$s4, 16($sp)
 	jr	$ra
-	addiu	$sp, $sp, 24		# delay slot
+	addiu	$sp, $sp, 32	# delay slot
+	.end	uvc_swap5551_vfpu
+	.size	uvc_swap5551_vfpu, .-uvc_swap5551_vfpu
+
+/*
+ * unsigned int uvc_wb_flush(void)
+ * Waits until the VFPU write buffer has delivered everything to the bus (vflush stalls the pipeline until it is
+ * empty), then sync. Call it before a request whose data came out of sv.q,wb is handed to the USB bus driver, and
+ * after any plain uncached CPU stores that belong to the same request. Returns the COP0 Count ticks it took
+ * (debug build), 0 otherwise. No lv follows the vflush (errata 2.4 would need a vsync2 there).
+ */
+	.align	4
+	.globl	uvc_wb_flush
+	.type	uvc_wb_flush, @function
+	.ent	uvc_wb_flush
+uvc_wb_flush:
+#if UVC_DEBUG
+	mfc0	$t8, $9
+#endif
+	vflush
+	vnop
+	sync
+#if UVC_DEBUG
+	mfc0	$t9, $9
+	jr	$ra
+	subu	$v0, $t9, $t8		# delay slot
 #else
 	jr	$ra
-	nop
+	addu	$v0, $zero, $zero	# delay slot
 #endif
-	.end	uvc_swap_lines
-	.size	uvc_swap_lines, .-uvc_swap_lines
+	.end	uvc_wb_flush
+	.size	uvc_wb_flush, .-uvc_wb_flush
