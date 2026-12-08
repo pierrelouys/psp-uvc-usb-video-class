@@ -17,7 +17,8 @@ A plugin that streams your PSP screen and game audio to a computer over USB. It 
   bit replication, so full white is 0xFF.
 * The display address is checked after every chunk (8 rows, one USB request). When a game flips its buffers
   mid-read, the frame is started over from the new front buffer (or the chunk is read again), so a frame never
-  mixes a buffer that is being redrawn into the picture.
+  mixes a buffer that is being redrawn into the picture. A change of format or stride mid-frame is followed the
+  same way; queued requests are never cancelled for it.
 * The scanout has to be in VRAM, on a cache line, with a row pitch that is a multiple of 16 pixels (every
   normal game: 480 wide, stride 512). When it is not (the HOME menu is drawn from main RAM; a game that draws
   into main RAM; an unknown format), the last captured frame is sent again about ten times a second. **The

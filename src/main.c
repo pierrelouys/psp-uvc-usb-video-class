@@ -1041,8 +1041,9 @@ static void vq_abort(void)
 			}
 		}
 	}
+	/* a request that did not come back is still the bus driver's: rewriting or resubmitting it corrupts its queue */
 	for (i = 0; i < VQ_N; i++)
-		vq_sub[i] = 0;
+		vq_sub[i] = vq_sub[i] && !vq_done[i];
 	sceKernelClearEventFlag(uvc_frame_req_evflag, ~EVENT_FRAME_SENT);
 }
 
@@ -1057,7 +1058,7 @@ static int ring_acquire(int b, unsigned int *send_us)
 		int ret = vq_wait(b);
 
 		*send_us += sceKernelGetSystemTimeLow() - tq;
-		vq_sub[b] = 0;
+		vq_sub[b] = !vq_done[b];
 		if (ret != 0) {
 			vq_abort();
 			return ret < 0 ? ret : 1;
@@ -1299,13 +1300,14 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 {
 	const u32 hdr0 = UVC_PAYLOAD_HEADER_SIZE |
 			 ((UVC_STREAM_EOH | UVC_STREAM_EOF | (fid ? UVC_STREAM_FID : 0)) << 8);
-	const int bpp = fb_bpp(fmt);
-	const int is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
+	/* these follow the display if its format changes under the read (see "Follow the display") */
+	int bpp = fb_bpp(fmt);
+	int is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
 	/* the assembly loops: VFPU write buffer to the uncached ring */
-	const int use_asm = fmt != SCE_DMACPLUS_LCDC_FORMAT_RGB565 && fmt != SCE_DMACPLUS_LCDC_FORMAT_RGBA4444;
+	int use_asm = fmt != SCE_DMACPLUS_LCDC_FORMAT_RGB565 && fmt != SCE_DMACPLUS_LCDC_FORMAT_RGBA4444;
 	const unsigned int per_row = UVC_FRAME_W / 16;
 	const unsigned int chunk_lines = UVC_CHUNK_ROWS * per_row;
-	const int row_bytes = stride * bpp;
+	int row_bytes = stride * bpp;
 	u32 phys = (u32)(uintptr_t)fbaddr & 0x1fffffffu;
 	const unsigned char *src = (const unsigned char *)(phys | 0x80000000u);
 	unsigned int t0 = NOW_US(), tsend0 = *send_us;
@@ -1382,10 +1384,24 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 			if (now != phys) {
 				int fw = 0, fs = 0, ff = -1;
 
-				/* a flip that also changed the mode would make the new buffer unreadable the same way */
-				if (sceDmacplusLcdcGetFormat(&fw, &fs, &ff) < 0 || ff != fmt || fs != stride ||
+				/*
+				 * Only a scanout that cannot be read ends the frame. A new format or stride is followed
+				 * like a flip: cancelling the requests already queued does not work on this endpoint (the
+				 * log of a 5551 -> 8888 switch: none of them ever completes and every frame after that
+				 * times out, even after the host reopened the stream).
+				 */
+				if (sceDmacplusLcdcGetFormat(&fw, &fs, &ff) < 0 ||
 				    !fb_capturable((const void *)(uintptr_t)now, ff, fs))
 					goto torn;
+				if (ff != fmt || fs != stride) {
+					fmt = ff;
+					stride = fs;
+					bpp = fb_bpp(fmt);
+					is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
+					use_asm = fmt != SCE_DMACPLUS_LCDC_FORMAT_RGB565 &&
+						  fmt != SCE_DMACPLUS_LCDC_FORMAT_RGBA4444;
+					row_bytes = stride * bpp;
+				}
 				phys = now;
 				src = (const unsigned char *)(now | 0x80000000u);
 				nd_flips++;

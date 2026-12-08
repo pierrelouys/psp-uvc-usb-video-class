@@ -209,84 +209,33 @@ uvc_swap_rows:
 /*
  *   void uvc_swap5551_vfpu(struct uvc_swap_job *job);    5551 again, converted in the VFPU, 4 pixels per op
  *
- * Same job, quads, carry and errata rules as uvc_swap_rows. Per source word pair:
+ * Same job, quads, carry and errata rules as uvc_swap_rows. Two lines per loop pass (LINE5551V), 15 passes per row.
+ * Per source word pair:
  *     and      drops both alpha bits of a source word, mtv (one per TWO pixels)
  *     vus2i.p  4 pixels -> 4 lanes p << 15
- *     F0 = p, F5 = floor(p / 32), F10 = floor(p / 1024)     (vi2f with a scale, vf2id, vi2f)
- *     R = F0 - 32 F5, G = F5 - 32 F10, B = F10; each * 8.25, vf2iz scale 23 (= bit replication, exact)
+ *     x5 = p / 32, x10 = p / 1024 (vi2f with a scale); F5i = floor(x5), F10i = floor(x10) (vf2id)
+ *     F5s = F5i / 32, B = F10i (vi2f with a scale of 5 and 0)
+ *     R / 1024 = x10 - F5s, G / 32 = F5s - B        (exact in float)
+ *     vscl by 8448, 264 and 8.25 gives R, G, B * 8.25; vf2iz scale 23 (= bit replication, exact)
  *     vi2uc.q  one finished 0xFFRRGGBB pixel, read as a ROW of the group's matrix (the transpose is free),
  *              written straight into its place in the output quads or the carry.
  * M0 output quads. M1..M4 one per group: columns B, G, R, 0x7F800000 (alpha). M5 temporaries, M6 source words,
- * S700 = 32.0, S701 = 8.25, S720..S722 carry. The 4 groups run in lockstep to cover the VFPU latencies.
+ * S700 = 264.0, S701 = 8.25, S702 = 8448.0, S720..S722 carry. The 4 groups run in blocks of 4 operations of the
+ * same kind, so a result is never needed less than 5 operations after it was made (the VFPU latency).
  * Debug: cy[0] loads + and + mtv, cy[1] conversion, cy[2] sv.q,wb + vnop.
- * Checked on the device against the C formula for all 65536 pixel values.
  */
-	.align	6
-	.globl	uvc_swap5551_vfpu
-	.type	uvc_swap5551_vfpu, @function
-	.ent	uvc_swap5551_vfpu
-uvc_swap5551_vfpu:
-	addiu	$sp, $sp, -32
-	sw	$s0, 0($sp)
-	sw	$s1, 4($sp)
-	sw	$s2, 8($sp)
-	sw	$s3, 12($sp)
-	sw	$s4, 16($sp)
-	sw	$a0, 24($sp)
-	lw	$s4, 0($a0)
-	lw	$a1, 4($a0)
-	lw	$a2, 8($a0)
-	lw	$a3, 12($a0)
-	lw	$t0, 16($a0)
-	lw	$t1, 20($a0)
-	lw	$t2, 24($a0)
-	mtv	$t0, S720	# carry
-	mtv	$t1, S721	# carry
-	mtv	$t2, S722	# carry
-	addu	$s0, $zero, $zero
-	addu	$s1, $zero, $zero
-	addu	$s2, $zero, $zero
-	lui	$t0, 0x4200
-	mtv	$t0, S700	# 32.0
-	lui	$t0, 0x4104
-	mtv	$t0, S701	# 8.25
-	lui	$t0, 0x7F80	# 255 << 23
-	mtv	$t0, S130
-	mtv	$t0, S131
-	mtv	$t0, S132
-	mtv	$t0, S133
-	mtv	$t0, S230
-	mtv	$t0, S231
-	mtv	$t0, S232
-	mtv	$t0, S233
-	mtv	$t0, S330
-	mtv	$t0, S331
-	mtv	$t0, S332
-	mtv	$t0, S333
-	mtv	$t0, S430
-	mtv	$t0, S431
-	mtv	$t0, S432
-	mtv	$t0, S433
-	lui	$at, 0x7FFF
-	beq	$a3, $zero, 9f
-	ori	$at, $at, 0x7FFF	# delay slot
-
-2:
-	addu	$a0, $s4, $zero
-	addiu	$s3, $zero, 30
-
-1:
+	.macro	LINE5551V soff, doff
 #if UVC_DEBUG
 	mfc0	$t8, $9
 #endif
-	lw	$t0, 0($a0)
-	lw	$t1, 4($a0)
-	lw	$t2, 8($a0)
-	lw	$t3, 12($a0)
-	lw	$t4, 16($a0)
-	lw	$t5, 20($a0)
-	lw	$t6, 24($a0)
-	lw	$t7, 28($a0)
+	lw	$t0, \soff+0($a0)
+	lw	$t1, \soff+4($a0)
+	lw	$t2, \soff+8($a0)
+	lw	$t3, \soff+12($a0)
+	lw	$t4, \soff+16($a0)
+	lw	$t5, \soff+20($a0)
+	lw	$t6, \soff+24($a0)
+	lw	$t7, \soff+28($a0)
 	and	$t0, $t0, $at
 	and	$t1, $t1, $at
 	and	$t2, $t2, $at
@@ -313,74 +262,62 @@ uvc_swap5551_vfpu:
 	vus2i.p	C510, C602
 	vus2i.p	C520, C610
 	vus2i.p	C530, C612
-	vi2f.q	C120, C500, 15
-	vi2f.q	C220, C510, 15
-	vi2f.q	C320, C520, 15
-	vi2f.q	C420, C530, 15
-	vi2f.q	C110, C500, 20
-	vi2f.q	C210, C510, 20
-	vi2f.q	C310, C520, 20
-	vi2f.q	C410, C530, 20
-	vi2f.q	C100, C500, 25
-	vi2f.q	C200, C510, 25
-	vi2f.q	C300, C520, 25
-	vi2f.q	C400, C530, 25
-	vf2id.q	C110, C110, 0
-	vf2id.q	C210, C210, 0
-	vf2id.q	C310, C310, 0
-	vf2id.q	C410, C410, 0
-	vf2id.q	C100, C100, 0
-	vf2id.q	C200, C200, 0
-	vf2id.q	C300, C300, 0
-	vf2id.q	C400, C400, 0
-	vi2f.q	C110, C110, 0
-	vi2f.q	C210, C210, 0
-	vi2f.q	C310, C310, 0
-	vi2f.q	C410, C410, 0
-	vi2f.q	C100, C100, 0
-	vi2f.q	C200, C200, 0
-	vi2f.q	C300, C300, 0
-	vi2f.q	C400, C400, 0
-	vscl.q	C500, C110, S700
-	vscl.q	C510, C210, S700
-	vscl.q	C520, C310, S700
-	vscl.q	C530, C410, S700
-	vsub.q	C120, C120, C500
-	vsub.q	C220, C220, C510
-	vsub.q	C320, C320, C520
-	vsub.q	C420, C420, C530
-	vscl.q	C500, C100, S700
-	vscl.q	C510, C200, S700
-	vscl.q	C520, C300, S700
-	vscl.q	C530, C400, S700
-	vsub.q	C110, C110, C500
-	vsub.q	C210, C210, C510
-	vsub.q	C310, C310, C520
-	vsub.q	C410, C410, C530
-	vscl.q	C100, C100, S701
-	vscl.q	C200, C200, S701
-	vscl.q	C300, C300, S701
-	vscl.q	C400, C400, S701
-	vscl.q	C110, C110, S701
-	vscl.q	C210, C210, S701
-	vscl.q	C310, C310, S701
-	vscl.q	C410, C410, S701
-	vscl.q	C120, C120, S701
-	vscl.q	C220, C220, S701
-	vscl.q	C320, C320, S701
-	vscl.q	C420, C420, S701
+	vi2f.q	C110, C500, 20	# p / 32
+	vi2f.q	C210, C510, 20	# p / 32
+	vi2f.q	C310, C520, 20	# p / 32
+	vi2f.q	C410, C530, 20	# p / 32
+	vi2f.q	C100, C500, 25	# p / 1024
+	vi2f.q	C200, C510, 25	# p / 1024
+	vi2f.q	C300, C520, 25	# p / 1024
+	vi2f.q	C400, C530, 25	# p / 1024
+	vf2id.q	C500, C110, 0	# floor(p / 32)
+	vf2id.q	C510, C210, 0	# floor(p / 32)
+	vf2id.q	C520, C310, 0	# floor(p / 32)
+	vf2id.q	C530, C410, 0	# floor(p / 32)
+	vf2id.q	C120, C100, 0	# floor(p / 1024) = B
+	vf2id.q	C220, C200, 0	# floor(p / 1024) = B
+	vf2id.q	C320, C300, 0	# floor(p / 1024) = B
+	vf2id.q	C420, C400, 0	# floor(p / 1024) = B
+	vi2f.q	C110, C500, 5	# floor(p / 32) / 32
+	vi2f.q	C210, C510, 5	# floor(p / 32) / 32
+	vi2f.q	C310, C520, 5	# floor(p / 32) / 32
+	vi2f.q	C410, C530, 5	# floor(p / 32) / 32
+	vi2f.q	C500, C120, 0	# B
+	vi2f.q	C510, C220, 0	# B
+	vi2f.q	C520, C320, 0	# B
+	vi2f.q	C530, C420, 0	# B
+	vsub.q	C120, C100, C110	# R / 1024
+	vsub.q	C220, C200, C210	# R / 1024
+	vsub.q	C320, C300, C310	# R / 1024
+	vsub.q	C420, C400, C410	# R / 1024
+	vsub.q	C110, C110, C500	# G / 32
+	vsub.q	C210, C210, C510	# G / 32
+	vsub.q	C310, C310, C520	# G / 32
+	vsub.q	C410, C410, C530	# G / 32
+	vscl.q	C100, C500, S701	# B * 8.25
+	vscl.q	C200, C510, S701	# B * 8.25
+	vscl.q	C300, C520, S701	# B * 8.25
+	vscl.q	C400, C530, S701	# B * 8.25
+	vscl.q	C120, C120, S702	# R * 8.25
+	vscl.q	C220, C220, S702	# R * 8.25
+	vscl.q	C320, C320, S702	# R * 8.25
+	vscl.q	C420, C420, S702	# R * 8.25
+	vscl.q	C110, C110, S700	# G * 8.25
+	vscl.q	C210, C210, S700	# G * 8.25
+	vscl.q	C310, C310, S700	# G * 8.25
+	vscl.q	C410, C410, S700	# G * 8.25
 	vf2iz.q	C100, C100, 23
 	vf2iz.q	C200, C200, 23
 	vf2iz.q	C300, C300, 23
 	vf2iz.q	C400, C400, 23
-	vf2iz.q	C110, C110, 23
-	vf2iz.q	C210, C210, 23
-	vf2iz.q	C310, C310, 23
-	vf2iz.q	C410, C410, 23
 	vf2iz.q	C120, C120, 23
 	vf2iz.q	C220, C220, 23
 	vf2iz.q	C320, C320, 23
 	vf2iz.q	C420, C420, 23
+	vf2iz.q	C110, C110, 23
+	vf2iz.q	C210, C210, 23
+	vf2iz.q	C310, C310, 23
+	vf2iz.q	C410, C410, 23
 	vi2uc.q	S003, R100	# p0
 	vi2uc.q	S010, R101	# p1
 	vi2uc.q	S011, R102	# p2
@@ -402,20 +339,81 @@ uvc_swap5551_vfpu:
 	subu	$t9, $t8, $t9
 	addu	$s1, $s1, $t9
 #endif
-	addiu	$s3, $s3, -1
-	sv.q	C000, 0($a2), wb
-	sv.q	C010, 16($a2), wb
-	sv.q	C020, 32($a2), wb
-	sv.q	C030, 48($a2), wb
+	sv.q	C000, \doff+0($a2), wb
+	sv.q	C010, \doff+16($a2), wb
+	sv.q	C020, \doff+32($a2), wb
+	sv.q	C030, \doff+48($a2), wb
 	vnop	# errata: before the next VFPU register write
 #if UVC_DEBUG
 	mfc0	$t9, $9
 	subu	$t8, $t9, $t8
 	addu	$s2, $s2, $t8
 #endif
-	addiu	$a0, $a0, 32
+	.endm
+
+	.align	6
+	.globl	uvc_swap5551_vfpu
+	.type	uvc_swap5551_vfpu, @function
+	.ent	uvc_swap5551_vfpu
+uvc_swap5551_vfpu:
+	addiu	$sp, $sp, -32
+	sw	$s0, 0($sp)
+	sw	$s1, 4($sp)
+	sw	$s2, 8($sp)
+	sw	$s3, 12($sp)
+	sw	$s4, 16($sp)
+	sw	$a0, 24($sp)
+	lw	$s4, 0($a0)
+	lw	$a1, 4($a0)
+	lw	$a2, 8($a0)
+	lw	$a3, 12($a0)
+	lw	$t0, 16($a0)
+	lw	$t1, 20($a0)
+	lw	$t2, 24($a0)
+	mtv	$t0, S720	# carry
+	mtv	$t1, S721	# carry
+	mtv	$t2, S722	# carry
+	addu	$s0, $zero, $zero
+	addu	$s1, $zero, $zero
+	addu	$s2, $zero, $zero
+	lui	$t0, 0x4384
+	mtv	$t0, S700	# 264.0
+	lui	$t0, 0x4104
+	mtv	$t0, S701	# 8.25
+	lui	$t0, 0x4604
+	mtv	$t0, S702	# 8448.0
+	lui	$t0, 0x7F80	# 255 << 23
+	mtv	$t0, S130
+	mtv	$t0, S131
+	mtv	$t0, S132
+	mtv	$t0, S133
+	mtv	$t0, S230
+	mtv	$t0, S231
+	mtv	$t0, S232
+	mtv	$t0, S233
+	mtv	$t0, S330
+	mtv	$t0, S331
+	mtv	$t0, S332
+	mtv	$t0, S333
+	mtv	$t0, S430
+	mtv	$t0, S431
+	mtv	$t0, S432
+	mtv	$t0, S433
+	lui	$at, 0x7FFF
+	beq	$a3, $zero, 9f
+	ori	$at, $at, 0x7FFF	# delay slot
+
+2:
+	addu	$a0, $s4, $zero
+	addiu	$s3, $zero, 30
+
+1:
+	LINE5551V	0, 0
+	LINE5551V	32, 64
+	addiu	$s3, $s3, -2
+	addiu	$a0, $a0, 64
 	bne	$s3, $zero, 1b
-	addiu	$a2, $a2, 64	# delay slot
+	addiu	$a2, $a2, 128	# delay slot
 
 	addiu	$a3, $a3, -1
 	addu	$s4, $s4, $a1
