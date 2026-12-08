@@ -68,25 +68,6 @@
 
 #define VIDEO_FRAME_SIZE_YUY2(w, h)		((w) * (h) * 2)
 
-#ifndef UVC_NOME
-#define UVC_NOME 0
-#endif
-/* NOME build: the frame is sent as uncompressed RGB32 (no colour conversion on the CPU). */
-#if UVC_NOME
-#define UVC_VIDEO_BPP			4
-#define UVC_VIDEO_GUID			UVC_GUID_FORMAT_RGB32
-#define UVC_VIDEO_BITS			32
-#define UVC_VIDEO_BITRATE_BPP		32
-#define UVC_VIDEO_DEFAULT_FPS		30
-#else
-#define UVC_VIDEO_BPP			2
-#define UVC_VIDEO_GUID			UVC_GUID_FORMAT_YUY2
-#define UVC_VIDEO_BITS			16
-#define UVC_VIDEO_BITRATE_BPP		12
-#define UVC_VIDEO_DEFAULT_FPS		60
-#endif
-#define VIDEO_FRAME_SIZE(w, h)			((w) * (h) * UVC_VIDEO_BPP)
-
 #define FRAME_BITRATE(w, h, bpp, interval)	(((w) * (h) * (bpp)) / ((interval) * 100 * 1E-9))
 #define FPS_TO_INTERVAL(fps)			((1E9 / 100) / (fps))
 
@@ -171,8 +152,8 @@ static struct __attribute__((packed)) {
 		.bDescriptorSubType		= UVC_VS_FORMAT_UNCOMPRESSED,
 		.bFormatIndex			= FORMAT_INDEX_UNCOMPRESSED_YUY2,
 		.bNumFrameDescriptors		= 1,
-		.guidFormat			= UVC_VIDEO_GUID,
-		.bBitsPerPixel			= UVC_VIDEO_BITS,
+		.guidFormat			= UVC_GUID_FORMAT_YUY2,
+		.bBitsPerPixel			= 16,
 		.bDefaultFrameIndex		= 1,
 		.bAspectRatioX			= 0,
 		.bAspectRatioY			= 0,
@@ -188,10 +169,10 @@ static struct __attribute__((packed)) {
 			.bmCapabilities			= 0,
 			.wWidth				= 480,
 			.wHeight			= 272,
-			.dwMinBitRate			= FRAME_BITRATE(480, 272, UVC_VIDEO_BITRATE_BPP, FPS_TO_INTERVAL(30)),
-			.dwMaxBitRate			= FRAME_BITRATE(480, 272, UVC_VIDEO_BITRATE_BPP, FPS_TO_INTERVAL(60)),
-			.dwMaxVideoFrameBufferSize	= VIDEO_FRAME_SIZE(480, 272),
-			.dwDefaultFrameInterval		= FPS_TO_INTERVAL(UVC_VIDEO_DEFAULT_FPS),
+			.dwMinBitRate			= FRAME_BITRATE(480, 272, 12, FPS_TO_INTERVAL(30)),
+			.dwMaxBitRate			= FRAME_BITRATE(480, 272, 12, FPS_TO_INTERVAL(60)),
+			.dwMaxVideoFrameBufferSize	= VIDEO_FRAME_SIZE_YUY2(480, 272),
+			.dwDefaultFrameInterval		= FPS_TO_INTERVAL(60),
 			.bFrameIntervalType		= 2,
 			.dwFrameInterval		= {FPS_TO_INTERVAL(60), FPS_TO_INTERVAL(30)},
 		},

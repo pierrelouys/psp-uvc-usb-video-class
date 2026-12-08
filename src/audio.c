@@ -462,10 +462,9 @@ static int my_ChangeChannelConfig(int ch, int format)
 
 	rec(H_ChangeChannelConfig, ch, format, 0, ret);
 
-	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS) {
+	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS)
 		chans[ch].mono = (format & 0x10) != 0;
 		chans[ch].fmt_known = 1;
-	}
 	return ret;
 }
 
@@ -737,7 +736,6 @@ int audio_capture_init(void *ring_mem)
 }
 
 static int usbbus_state;		/* 0 untried, 1 ready, -1 unusable */
-void usbbus_sof_gate_remove(void);
 
 void audio_capture_shutdown(void)
 {
@@ -755,7 +753,6 @@ void audio_capture_shutdown(void)
 		sceKernelDcacheWritebackInvalidateAll();
 		sceKernelIcacheInvalidateAll();
 	}
-	usbbus_sof_gate_remove();
 	if (usbbus_state == 1)
 		usbbus_target_patch(1, 1);	/* stock behaviour */
 	hooks_in_place = 0;
@@ -928,131 +925,6 @@ int usbbus_measure_phase(int ep)
 	if (total < 24 || best * 100u < total * 75u)
 		return -1;
 	return best_phi;
-}
-
-/*
- * SOF gate (see analysis/USB_FIRMWARE_ANALYSIS.md).
- *
- * sceUSB_Driver arms a queued isochronous request from its SOF interrupt, which
- * fires every microframe, by calling the arm routine at +0x65F8 from +0x712C, and
- * then masks SOF again (+0x713C). The arm routine targets the descriptor at FN + 1
- * (with usbbus_target_patch(1, 0)), so the packet only goes out if the host polls
- * in the microframe after the arming interrupt.
- *
- * The call is redirected to usbbus_sof_hook(): the request is armed only in the
- * microframe before the host's poll microframe phi. The hook masks SOF again itself
- * after arming, exactly as the driver did, so the interrupt is still one-shot per
- * request. Only when a request is sent too early does the hook decline and leave SOF
- * open for another microframe or two; the sender (see audio_gate_schedule in
- * main.c) aims to be about 1.5 microframes early, so that is 2 interrupts per
- * millisecond, not 8. The mask instruction at +0x713C becomes a no-op so that the
- * driver's own masking cannot close SOF after a declined call. A request sent too
- * late for this millisecond waits for the next one; it is never armed in a wrong
- * microframe.
- *
- * The jal's operand is relocated, so the expected word is derived from the
- * module's load address. Every word is checked before anything is written.
- */
-#define USBBUS_SOF_ARM_OFF	0x65F8u
-#define USBBUS_SOF_CALL_OFF	0x712Cu
-#define USBBUS_SOF_MASK_OFF	0x713Cu
-#define USBBUS_SOF_MASK_ORIG	0x35EE0020u	/* ori t6, t7, 0x20  (mask SOF)  */
-#define USBBUS_SOF_MASK_KEEP	0x35EE0000u	/* ori t6, t7, 0     (leave it) */
-#define UDC_DEVIRQ_MASK		UDC_REG(0x410u)
-#define UDC_DEVIRQ_SOF		0x20u
-#define USBBUS_JAL(a)		(0x0C000000u | (((u32)(a) >> 2) & 0x03FFFFFFu))
-
-static volatile u32 *sof_call, *sof_mask;
-static u32 sof_call_orig;
-static void (*sof_arm)(void *);
-static volatile int sof_phi = -1;
-static int sof_state;			/* 0 not installed, 1 installed, -1 unusable */
-static volatile unsigned int sof_arms, sof_skips;
-
-/* Runs in the bus driver's SOF interrupt: a0 = the endpoint, nothing else is used. */
-static void usbbus_sof_hook(void *ep)
-{
-	int phi = sof_phi;
-
-	if (phi >= 0 && (int)(((UDC_DEVSTS >> 18) + 1u) & 7u) != phi) {
-		sof_skips++;
-		return;
-	}
-	sof_arms++;
-	sof_arm(ep);
-	UDC_DEVIRQ_MASK |= UDC_DEVIRQ_SOF;	/* what the driver's own masking at +0x713C did */
-}
-
-/* phi 0..7: arm only in the microframe before phi. phi < 0: stock behaviour (hook stays in, passes through). */
-int usbbus_sof_gate(int phi)
-{
-	if (phi < 0) {
-		sof_phi = -1;
-		return 0;
-	}
-	if (phi > 7)
-		return -1;
-	if (sof_state == 0) {
-		SceModule *m = sceKernelFindModuleByName("sceUSB_Driver");
-		u32 intr;
-
-		sof_state = -1;
-		if (m == NULL) {
-			LOG("usb: sof gate: sceUSB_Driver not found\n");
-		} else {
-			volatile u32 *c = (volatile u32 *)(m->text_addr + USBBUS_SOF_CALL_OFF);
-			volatile u32 *k = (volatile u32 *)(m->text_addr + USBBUS_SOF_MASK_OFF);
-			u32 arm = m->text_addr + USBBUS_SOF_ARM_OFF;
-			u32 hook = (u32)usbbus_sof_hook;
-
-			if (c[0] != USBBUS_JAL(arm) || k[0] != USBBUS_SOF_MASK_ORIG) {
-				LOG("usb: sof gate: unexpected words %08X (want %08X) and %08X; not patching\n",
-				    (unsigned)c[0], (unsigned)USBBUS_JAL(arm), (unsigned)k[0]);
-			} else if ((((u32)c + 4u) ^ hook) & 0xF0000000u) {
-				LOG("usb: sof gate: hook %08X is out of jal range of %p\n", (unsigned)hook, (void *)c);
-			} else {
-				sof_call = c;
-				sof_mask = k;
-				sof_call_orig = c[0];
-				sof_arm = (void (*)(void *))arm;
-				sof_phi = phi;
-				intr = sceKernelCpuSuspendIntr();
-				*c = USBBUS_JAL(hook);
-				*k = USBBUS_SOF_MASK_KEEP;
-				sceKernelDcacheWritebackInvalidateAll();
-				sceKernelIcacheInvalidateAll();
-				sceKernelCpuResumeIntr(intr);
-				sof_state = 1;
-				LOG("usb: sof gate installed (hook %08X, arm routine %08X)\n", (unsigned)hook, (unsigned)arm);
-			}
-		}
-	}
-	if (sof_state != 1)
-		return -1;
-	sof_phi = phi;
-	return 0;
-}
-
-/* Put the driver's two instructions back (before the plugin's memory goes away). */
-void usbbus_sof_gate_remove(void)
-{
-	if (sof_state == 1) {
-		u32 intr = sceKernelCpuSuspendIntr();
-
-		sof_phi = -1;
-		*sof_call = sof_call_orig;
-		*sof_mask = USBBUS_SOF_MASK_ORIG;
-		sceKernelDcacheWritebackInvalidateAll();
-		sceKernelIcacheInvalidateAll();
-		sceKernelCpuResumeIntr(intr);
-	}
-	sof_state = 0;
-}
-
-void usbbus_sof_stats(unsigned int *arms, unsigned int *skips)
-{
-	*arms = sof_arms;
-	*skips = sof_skips;
 }
 
 /* ---------------------------------------------------------------------- */
