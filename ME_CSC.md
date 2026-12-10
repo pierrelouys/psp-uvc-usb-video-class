@@ -57,7 +57,8 @@ Mailbox (user partition, uncached): `seq` (job number, 0 while the SC fills the 
 Before every trigger (`env_sample()` in `src/me_csc.c`; it only reads, never writes to the ME):
 
 1. the ME core image's witness word in main RAM (`0xA8300018`) is the one seen at setup,
-2. slot 13 read back from the ME's eDRAM through the Me2Sc channel (about 1 us) still holds our word,
+2. slot 13 still holds our word (read with ME command 0x6A through the locked call on the PSP-1000 image, since
+   the Me2Sc channel is no longer used per chunk; the Me2Sc channel on other images),
 3. the set of loaded modules (`sceKernelGetModuleIdListForKernel`, count and an order independent sum) is the
    one seen at setup.
 
@@ -614,3 +615,111 @@ codes 0x1C1..0x1C3). The format goes to the ME in vm[3]: 0 = 8888, 1 = 5551, 2 =
 `me_csc_load(..., fmt)`); 5551 and 565 both come in by a 16-bit DMA. Only 4444 still gets the black hold frame.
 The me_csc log no longer says "8888" for every format: job errors name the format of the job, and the stats line
 counts chunks per format.
+
+## 4444, restart guard, working stage timers (2026-12-10)
+
+* **RGBA4444 now runs on the ME** (format 3 in vm[3]): `tools/yuy2_4444.vmeg.c` is the 5551 kernel with 4-bit channels
+  (R 0..3, G 4..7, B 8..11) and every coefficient times 17 (4-bit v = 17 v on the 0..255 scale). The VME branch has no
+  4444 kernel, so this one is new and untested on hardware. `tools/gen_me_vme_kernel.py` regenerates all four `.inc`
+  files; its waits use timeout codes 0x201..0x203. Nothing is black-held any more.
+* **Clock restart guard:** `clock_restart()` only suspends the ME when the mailbox command (0xBFC00600) is 0x100, the
+  value every restart that worked found. With 0x187 there (as in the hung session) it releases the lock, logs
+  `WAITING` and tries again at the next attempt.
+* **Stage timers:** they read 0 because the ME's CP0 Count was stopped (Cause.DC, bit 27). The ME code now clears it at
+  the start of each job (as the VME branch does at ME start). The stats log gains an `ME job split` line: share of the
+  whole ME job per stage, plus an estimated us from the host-measured call time.
+
+## Injection without the DMACPlus window; the ME restart is gone (not compiled, not run)
+
+Black capture: the ME's own 0xBC100050 reads 07 until something sets more bits, so DMACPlus cannot reach the ME's
+memory, so slot 13 could not be written. The clock restart that was meant to cover this refused to run, or (without
+its guards) froze the PSP, depending on the state the game had left.
+
+The PSP-1000 ME image's command 0x6A (0x88346AC0) is `*a0 = a1[0x78 / 4]; return 0`: a one-word copy anywhere the
+ME can address. Sent through sceMeCore it reads and writes slot 13 under Sony's own lock with the window dead. Command
+13 then runs our code with no job, which ORs 0x1F into the ME's 0xBC100050, and the window opens. The same path
+recovers after the game resets the ME. clock_restart(), the thread manager lookups and the early injection are removed.
+
+The handler's four instructions are compared in main RAM before it is used. Other ME images (slim and later) have not
+been read: they still inject through DMACPlus only, so a dead window there still means no picture.
+
+Log lines to look for: `writing ... with ME command 0x6A`, `probe: the DMA window ANSWERS again`, `setup done`.
+
+## Diagnostic: as little of the game's memory as possible (not compiled, not run)
+
+Based on 034453. The ME path no longer keeps the 15 KB staging area or the 2 KB parity mask in the game's user partition:
+
+* The staging block in main RAM is now the mailbox (320 bytes) plus the DMACPlus list of one chunk (8 x 32 bytes), 640 bytes
+  with alignment, instead of 17,792. Nothing else of the old staging buffer was used since the raw rows go to the ME's eDRAM.
+* The parity mask is built in the module's own image (`mask_src`) and copied by one Sc2Me transfer into the ME-heap block,
+  which is now `[half 0 | half 1 | mask]`, 2 x 15,360 + 2,048 + 128 = 32,896 bytes asked from `sceMeMalloc` (it was 30,848).
+  The ME reads it from its eDRAM exactly as it reads the pixels (`vm[1]` = `0xA0000000 | ed_mask`). It is copied again
+  whenever the heap block is allocated again (first chunk, and after every ME reload). If that copy fails, the block is
+  freed and the chunk fails like a failed row load (paused, or `NO_ANSWER`).
+* The audio block no longer reserves the two unused transmit-buffer strides (15,488 bytes): `TX_BUF_COUNT` is 0.
+
+Still in the game's user partition, and why:
+
+| block | bytes | why it cannot go to the ME |
+|---|---|---|
+| `uvc_ring` (8 chunk buffers) | 62,016 | the USB controller sends from main RAM, and the ME's VME writes the converted pixels into it |
+| `uvc_tx` (audio ring) | 16,448 | the main CPU's audio hook writes it and the audio thread reads it |
+| `uvc_me_csc` (mailbox + list) | 640 | the main CPU polls the mailbox, and the ME code checks that it is a user-partition address |
+| `uvc_me_code` (the ME blob) | words x 4 + 64 | not moved: the code must exist before the ME can be made to open the DMA window that a copy into eDRAM needs, and a reloaded ME loses it |
+
+The module image, its .bss (log ring, audio packets, `mask_src`) and the thread stacks are not user-partition memory.
+`UVC_RING_N` (`src/main.c`) is the one knob left that would shrink the total further; it also shortens the queue of USB
+requests in flight, so it is left at 8.
+
+## Mask back in main RAM, kernel-partition log line (not compiled, not run)
+
+Based on 055415. The 2 KB parity mask is back in the main-RAM staging block (behind the DMACPlus list, `mask_phys`, as in
+034453), so the sceMeMalloc block is 2 x 15,360 + 128 = 30,848 bytes again and `ed_alloc` no longer does a mask DMA.
+Main RAM for the ME path: mailbox 320 + list 256 + mask 2,048 + 64. `log_user_memory()` now also logs
+`kernel partition (1): free N, largest block M` (SysMemForKernel 9697CD32 / E6581468, stubs added).
+
+## DMACPlus out of the steady state (build 2026-12-10, after 052203)
+
+Evidence: every cinematic run that froze (014930, 034453, 052203, 053851) has a DMACPlus timeout with the Sc2Me/Me2Sc
+channel left at 0xC000 / 0xC001 while the codec power (0xBC100070) is 7; runs that got past the cinematic have none.
+Memory layout differed between those builds and never mattered. Working theory (supported by the logs, not proven):
+on timeout we wrote the enable bit to 0, aborting a transfer half done on a gated bus, and the codec's own transfer
+on the same channel pair (0xBC800180 / 0xBC8001A0, shared with Sony's sceDmacplus) then never finished.
+
+Changes (nothing compiled or run by the author):
+
+1. The per-chunk slot check no longer reads through Me2Sc. `slot_read()` uses ME command 0x6A (locked sceMeCore
+   call, no DMACPlus) on the PSP-1000 image; if the ME is not usable for a call it reports the slot unreadable
+   without any DMACPlus access. Re-injection (`slot_write`) does the same. Other images keep the DMA path.
+   Setup, the clock probe and shutdown still use DMACPlus (not steady state).
+2. A DMA timeout never clears the enable bit. The channel is left alone, the frame fails, and the channel is marked
+   stuck: further starts return at once (no 50 ms wait per chunk) until it goes idle by itself or DMA_RETRY_US
+   (1 s) passes. Log line: `dma ...: TIMEOUT ..., channel left alone` and `dma: channel ... went idle by itself`.
+3. Because the slot check no longer touches the DMA window, a dead window is detected where it is used: a failed
+   row copy sets `win_dead`, which makes the environment check report `dma-window-dead` and reuses the pause /
+   probe / settle recovery. `me_open()` clears it when the probe's DMA read answers again.
+
+Not changed: the row copy (VRAM -> ME eDRAM) is still on Sc2Me, one linked transfer per chunk. If the freeze
+remains, that is the next suspect and moving it off DMACPlus costs about 10 ms per frame on the CPU.
+What to check in the next log: any `TIMEOUT ... channel left alone` line, the `dmac sc2me st=` value in the hw
+lines (0xC000 idle is normal; 0xC001 stays set only while a transfer is stuck), and whether `avcpower(70)` drops
+7 -> 3 after the cinematic.
+
+
+## Codec gate (build after 060223)
+
+The 060223 log (DMACPlus aborts removed, slot check moved off DMACPlus) shows no DMA timeout at all and the game
+still froze after the cinematic. So the DMACPlus-abort theory is dead. What is left that is ours and runs during the
+cinematic: the ME job itself, which resets and drives the VME and DMAC that the game's AVC decoder uses.
+
+This build keeps ALL of our hardware activity off while the decoder is powered (0xBC100070 bit 2; 3 idle, 7
+decoding in every log): `me_csc_codec_busy()`. `me_csc_load`, `me_csc_preload`, `me_csc_convert` and the frame loop
+(which sends the last frame again via `hold_frame`) all check it. The cinematic is therefore NOT captured in this
+build (OBS shows the last frame before it). It is a test, not the final design:
+
+* game survives the cinematic -> our VME / DMAC use was what hung the decoder; next step is a converter that is safe
+  while the decoder runs (CPU, or the ME without touching the VME), used only for that window;
+* game still freezes -> the ME job is exonerated; the cause is elsewhere in the plugin (USB, audio hooks, setup).
+
+Log: `me_csc: video codec power ON/OFF (0xBC100070 = ...)` at each change, and `video codec powered: N chunk calls
+skipped` in the 5 s statistics.

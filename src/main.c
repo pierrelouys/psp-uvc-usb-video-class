@@ -101,7 +101,7 @@ static SceUID uvc_frame_req_evflag = -1;
  * r of the stream: its buffer holds output lines 240 r .. 240 (r + 1) - 1 (the last one also the 3 words behind them).
  * YUY2 is top-down: the rows are sent in framebuffer order (the RGB32 stream was sent flipped). RGBA8888,
  * RGBA5551 and RGB565 are captured (the ME's VME converts them to YUY2: convert8888 / convert5551 / convert565);
- * 4444 is not capturable in this build and gets the black hold frame (their RGB32 loops are left as they were, unused).
+ * 4444 is converted by the ME too (its own kernel, tools/yuy2_4444.vmeg.c).
  */
 #define UVC_FRAME_W		480
 #define UVC_FRAME_H		272
@@ -121,7 +121,7 @@ _Static_assert(UVC_FRAME_H % UVC_CHUNK_ROWS == 0, "chunks must cover the frame e
  * old "tx buffers + ring" block, with the ring behind the two (now unused) tx buffer strides. The frame
  * chunk ring is allocated right after it.
  */
-#define TX_BUF_COUNT	2
+#define TX_BUF_COUNT	0
 #define TX_BUF_ALIGN	64
 #define TX_BUF_STRIDE	(((UVC_CHUNK_SIZE) + TX_BUF_ALIGN - 1) & ~(TX_BUF_ALIGN - 1))
 #define TX_BLOCK_SIZE	(TX_BUF_COUNT * TX_BUF_STRIDE + AUDIO_RING_BYTES + TX_BUF_ALIGN)
@@ -130,8 +130,14 @@ static SceUID audio_ring_blk = -1;
 static void *audio_ring_mem;	/* AUDIO_RING_BYTES behind the old tx buffer area, or NULL */
 
 /* User-partition figures only: documented user API, no kernel internals. */
+/* SysMemForKernel (stubs/SysMemForKernel.S): partition 1 is the kernel partition */
+extern unsigned int sceKernelPartitionTotalFreeMemSize(int pid);
+extern unsigned int sceKernelPartitionMaxFreeMemSize(int pid);
+
 static void log_user_memory(void)
 {
+	LOG("kernel partition (1): free %u, largest block %u\n",
+	    sceKernelPartitionTotalFreeMemSize(1), sceKernelPartitionMaxFreeMemSize(1));
 	LOG("user partition: free %u, largest block %u\n",
 	    (unsigned int)sceKernelTotalFreeMemSize(), (unsigned int)sceKernelMaxFreeMemSize());
 }
@@ -139,7 +145,7 @@ static void log_user_memory(void)
 /* User memory is the game's: take it from the top so the bottom, where fixed-address homebrew loads, stays free. */
 static int audio_ring_alloc(void)
 {
-	SceUID blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_tx", PSP_SMEM_High,
+	SceUID blk = sceKernelAllocPartitionMemory(UVC_ALLOC_PARTITION, "uvc_tx", PSP_SMEM_High,
 					   TX_BLOCK_SIZE, NULL);
 	unsigned char *base;
 
@@ -958,6 +964,8 @@ static int me_fmt_of(int fmt)
 		return ME_CSC_FMT_5551;
 	case SCE_DMACPLUS_LCDC_FORMAT_RGB565:
 		return ME_CSC_FMT_565;
+	case SCE_DMACPLUS_LCDC_FORMAT_RGBA4444:
+		return ME_CSC_FMT_4444;
 	default:
 		return -1;
 	}
@@ -968,7 +976,7 @@ static int fb_capturable(const void *fb, int fmt, int stride)
 	u32 phys = (u32)(uintptr_t)fb & 0x1fffffffu;
 	int bpp = fb_bpp(fmt);
 
-	/* YUY2 stream: 8888, 5551 and 565 are converted (by the ME's VME); 4444 gets the black hold frame */
+	/* YUY2 stream: 8888, 5551, 565 and 4444 are converted (by the ME's VME) */
 	return me_fmt_of(fmt) >= 0 && bpp && phys >= VRAM_BASE && !(phys & 63u) && stride >= UVC_FRAME_W && stride <= 1024 &&
 	       !(stride & 15) && phys + (u32)UVC_FRAME_H * (u32)stride * (u32)bpp <= VRAM_END;
 }
@@ -1101,7 +1109,7 @@ static unsigned char *ring_buf(int b)
 static int ring_alloc(void)
 {
 	unsigned int size = UVC_RING_SIZE + 64;
-	SceUID blk = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_ring", PSP_SMEM_High, size, NULL);
+	SceUID blk = sceKernelAllocPartitionMemory(UVC_ALLOC_PARTITION, "uvc_ring", PSP_SMEM_High, size, NULL);
 	unsigned char *base;
 
 	if (blk < 0) {
@@ -1569,7 +1577,9 @@ static int send_frame(struct stream_stats *stats)
 		last_capture = capture;
 	}
 
-	if (capture)
+	if (capture && me_csc_codec_busy())
+		ret = hold_frame(fid, &send_us);	/* the game's video codec runs: we stay off the ME / VME / DMACPlus */
+	else if (capture)
 		ret = capture_frame(fid, fbaddr, fmt, fbstride, &csc_us, &send_us);
 	else
 		ret = hold_frame(fid, &send_us);
@@ -1810,10 +1820,6 @@ static int uvc_run(struct uvc_state *st)
 		PF_ADD(vblank, pf_v);
 		if (!run)
 			break;
-		/* put the ME code into the ME while its DMA window is open (see me_csc_early_poll) */
-		if (!stream)
-			me_csc_early_poll();
-
 		usb_state = sceUsbGetState();
 		if (usb_state != last_usb_state) {
 			LOG("USB state 0x%03X -> 0x%03X\n", last_usb_state, usb_state);

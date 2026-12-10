@@ -1,9 +1,9 @@
 /*
  * me_csc.c - runs the 8888 / 5551 / 565 -> YUY2 pixel conversion of the capture on the Media Engine (see include/me_csc.h).
  *
- * The code is put on the ME with MIST (Media Engine Injected Syscall using Transfer) by m-c/d, MIT licensed
- * (third_party/MIST-LICENSE.md): the ME is NOT reset; one word is written into slot 13 of the ME syscall table
- * through the Sc2Me DMACPlus channel. The slot is NOT triggered the MIST way: each job is command 13 of Sony's
+ * The code is put on the ME after MIST (Media Engine Injected Syscall using Transfer) by m-c/d, MIT licensed
+ * (third_party/MIST-LICENSE.md): the ME is NOT reset; one word is written into slot 13 of the ME syscall table,
+ * with Sony's ME command 0x6A on the PSP-1000 (see me_open()), through the Sc2Me DMACPlus channel on other models. The slot is NOT triggered the MIST way: each job is command 13 of Sony's
  * own ME call (sceMeCore, me_wrapper.prx), which shares the ME with the game's calls.
  *
  * Split of the work:
@@ -37,19 +37,6 @@ typedef unsigned int mu32;	/* as in the probe; the API takes uint32_t (= u32 in 
 extern int sceKernelGetModuleIdListForKernel(SceUID *mod_id_list, u32 size, u32 *mod_count, u32 user_mods_only);
 extern SceModule *sceKernelFindModuleByUID(SceUID modid);
 
-/* The mutex calls are NOT imported: a NID the firmware does not export would stop the whole plugin from loading
- * (no log at all). They are looked up in the thread manager's export tables when the restart needs them; a miss
- * only disables the restart and is logged. */
-typedef int (*lock_mutex_fn)(SceUID mutexid, int count, SceUInt *timeout);
-typedef int (*unlock_mutex_fn)(SceUID mutexid, int count);
-typedef int (*refer_mutex_fn)(SceUID mutexid, void *info);
-static lock_mutex_fn k_lock_mutex;
-static unlock_mutex_fn k_unlock_mutex;
-static refer_mutex_fn k_refer_mutex;
-typedef int (*idlist_fn)(int type, SceUID *readbuf, int readbufsize, int *idcount);
-static idlist_fn k_idlist;
-extern SceModule *sceKernelFindModuleByName(const char *modname);
-
 #define MH(addr)		(*(volatile mu32 *)(addr))
 #define SYNC()			__asm__ volatile("sync" ::: "memory")
 
@@ -69,6 +56,8 @@ extern SceModule *sceKernelFindModuleByName(const char *modname);
 
 #define ME_SRAM_PARAMS		0xBFC00600u
 #define ME_SRAM_704		0xBFC00704u
+#define RESET_REG		0xBC10004Cu
+#define ME_CLK_REG		0xBC100050u
 
 
 #define DMAP_INT_STATUS_A	0xBC800008u
@@ -108,6 +97,9 @@ extern SceModule *sceKernelFindModuleByName(const char *modname);
 #define STAGING_WORDS		(MAX_ROWS * ROW_PIXELS)
 #define MASK_HALFWORDS		1024u		/* one VME run */
 #define MASK_BYTES		(MASK_HALFWORDS * 2u)
+/* Main RAM kept for the staging block: only the DMACPlus list of one chunk (one 32-byte item per row). The raw rows
+ * and the parity mask are in the ME's eDRAM (see ed_alloc), not here. */
+#define STAGING_BYTES		(MAX_ROWS * LLI_BYTES + MASK_BYTES)	/* DMACPlus list + parity mask */
 #define ED_BYTES		(MAX_ROWS * ROW_PIXELS * 4u)
 /* two chunk blocks back to back (ED_BYTES is a multiple of 64): the DMACPlus fills one while the ME converts the
  * other, as the VME branch's two eDRAM frames do. 128 bytes: room to start on a 64-byte line and own the last
@@ -124,7 +116,8 @@ extern SceModule *sceKernelFindModuleByName(const char *modname);
  * three things, and only if all are as they were when the code was injected does it touch the shared ME
  * mailbox (SRAM) at all:
  *   - the ME core image's witness word in main RAM (a different image = a reload),
- *   - slot 13 itself, read back from the ME's eDRAM through the Me2Sc channel (1 us),
+ *   - slot 13 itself, read with Sony's ME command 0x6A through the locked ME call (PSP-1000 image; no DMACPlus
+ *     access: see slot_read()), through the Me2Sc channel on other images,
  *   - the set of loaded modules (the codec modules are loaded some time BEFORE the ME is rebooted).
  * Any difference: no trigger, state "paused". Once the three stay the same for SETTLE_US the ME is judged
  * stable: if the slot still holds our word the capture goes on, if the slot was reset to what it held
@@ -164,7 +157,7 @@ struct csc_mbx {
 	volatile mu32 qb[8];		/* 96..127 ME -> SC: the 0xBCC00000 block: [0..2] 00/30/40 before, [3..5] after, [6] applied */
 	volatile mu32 rb[16];		/* Me2Sc DMA destination (slot read-back) */
 	volatile mu32 vm[22];		/* 192.. the VME job (see me_csc_me.S): [0] result, [2] [4] [5] [6] ticks: register reset / pixel DMA
-					 * in / kernel / result DMA out ([1] SC -> ME: parity mask address, [3] SC -> ME: format 0 = 8888, 1 = 5551, 2 = 565), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
+					 * in / kernel / result DMA out ([1] SC -> ME: parity mask address, [3] SC -> ME: format 0 = 8888, 1 = 5551, 2 = 565, 3 = 4444), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
 					 * at the end, [12..20] saved DMAC registers, [21] VME runs of the job */
 } __attribute__((aligned(64)));
 
@@ -179,7 +172,7 @@ static int state;
 static SceUID blk_uid = -1, code_uid = -1;
 static struct csc_mbx *mbx;		/* cached alias of the mailbox; the staging buffer follows it */
 static mu32 staging_phys;
-static mu32 mask_phys;			/* the YUY2 parity mask (1024 halfwords), behind the staging buffer */
+static mu32 mask_phys;			/* the YUY2 parity mask (1024 halfwords), behind the DMACPlus list, in main RAM */
 static mu32 code_entry;			/* what goes into the slot: 0x80000000 | physical address of the copy */
 static mu32 slot_addr;			/* ME-local address of slot 13 */
 static mu32 slot_orig;			/* what the slot held before the latest injection (put back at shutdown) */
@@ -215,7 +208,7 @@ static int busy;			/* a job was triggered and is not known to be finished */
 static mu32 loaded_npix;
 static int loaded_fmt;			/* ME_CSC_FMT_* of the loaded chunk */
 static unsigned int loaded_bpp;		/* bytes per source pixel of the loaded chunk: 4 = 8888, 2 = 5551 / 565 */
-static const char *const fmt_names[ME_CSC_FMT_N] = { "8888", "5551", "565" };
+static const char *const fmt_names[ME_CSC_FMT_N] = { "8888", "5551", "565", "4444" };
 #define FMT_NAME(f)		((unsigned int)(f) < ME_CSC_FMT_N ? fmt_names[f] : "?")
 static mu32 setup_retry_at, setup_retry_gap;	/* state 0: no setup attempt before this time */
 static int setup_tries;
@@ -319,10 +312,28 @@ static inline void log_dump(const char *why) { (void)why; }
 #define DMAP_ENABLE		1u
 
 /* Start one transfer: waits (up to DMA_TIMEOUT_US) for the channel to be idle, then programs and enables it in one\n * step with interrupts off. *prevp gets the status the channel had, for dma_finish() to put back. */
+/* A transfer that timed out is NEVER aborted (see dma_finish()): the channel is left exactly as the hardware has it.
+ * While its enable bit stays set, starting another transfer on it can only fail, so after a timeout the channel
+ * is marked stuck and further starts return -2 at once (no 50 ms wait per chunk) until it goes idle by itself, or
+ * DMA_RETRY_US has passed (then one more bounded wait, in case it is only slow). */
+static mu32 dma_stuck_t[2];
+static unsigned char dma_stuck[2];
+#define DMA_STUCK_IDX(chan)	((chan) == DMAP_SC2ME ? 0 : 1)
+
 static int dma_start_ex(mu32 chan, mu32 src, mu32 dst, mu32 next, mu32 ctrl, mu32 *prevp)
 {
 	unsigned int intr;
 	mu32 t0 = now_us(), st0;
+	const int si = DMA_STUCK_IDX(chan);
+
+	if (dma_stuck[si]) {
+		if (!(rd(chan + DMAP_STATUS) & DMAP_ENABLE)) {
+			dma_stuck[si] = 0;
+			LOGNOW("me_csc: dma: channel %08X went idle by itself (status %08X)\n", chan, rd(chan + DMAP_STATUS));
+		} else if ((mu32)(t0 - dma_stuck_t[si]) < DMA_RETRY_US) {
+			return -2;
+		}
+	}
 
 	/* The busy check and the start are one step with interrupts off, so a transfer another thread starts
 	 * in between cannot have its registers overwritten. */
@@ -335,10 +346,13 @@ static int dma_start_ex(mu32 chan, mu32 src, mu32 dst, mu32 next, mu32 ctrl, mu3
 		if ((mu32)(now_us() - t0) >= DMA_TIMEOUT_US) {
 			LOGNOW("me_csc: dma: channel %08X running (status %08X) for %u us, not started\n", chan, st0,
 			       DMA_TIMEOUT_US);
+			dma_stuck[si] = 1;
+			dma_stuck_t[si] = now_us();
 			return -1;
 		}
 		sceKernelDelayThread(100);
 	}
+	dma_stuck[si] = 0;
 	*prevp = st0;
 
 	MH(chan + DMAP_SRC) = src;
@@ -359,9 +373,16 @@ static int dma_finish(const char *what, mu32 chan, mu32 prev, mu32 src, mu32 dst
 
 	while ((st0 = rd(chan + DMAP_STATUS)) & DMAP_ENABLE) {
 		if ((mu32)(now_us() - t0) >= DMA_TIMEOUT_US) {
-			MH(chan + DMAP_STATUS) = prev & ~DMAP_ENABLE;
-			SYNC();
-			LOGNOW("me_csc: dma %s: TIMEOUT after %u us (status %08X), channel stopped; src=%08X dst=%08X "
+			/* NOT aborted: clearing the enable bit of a transfer that is half done on a gated bus is what
+			 * left the channel at 0xC00x with the game's video codec waiting behind it (the logs of the
+			 * cinematic runs). The transfer may still complete later; its destination (a chunk block in the
+			 * ME's eDRAM) is ours and nobody reads it before the next successful load. The caller fails
+			 * the frame. */
+			const int si = DMA_STUCK_IDX(chan);
+
+			dma_stuck[si] = 1;
+			dma_stuck_t[si] = now_us();
+			LOGNOW("me_csc: dma %s: TIMEOUT after %u us (status %08X), channel left alone; src=%08X dst=%08X "
 			       "ctrl=%08X\n", what, DMA_TIMEOUT_US, st0, src, dst, ctrl);
 			if (!quiet || (mu32)(now_us() - hw_log_t) >= 4000000u) {
 				hw_log_t = now_us();
@@ -398,11 +419,14 @@ static void pre_drop(void)
 static int dma_run_ex(const char *what, mu32 chan, mu32 src, mu32 dst, mu32 next, mu32 ctrl, int quiet)
 {
 	mu32 prev, t0;
+	int sr;
 
 	if (chan == DMAP_SC2ME)
 		pre_drop();
-	if (dma_start_ex(chan, src, dst, next, ctrl, &prev) < 0) {
-		LOGNOW("me_csc: dma %s: not started\n", what);
+	sr = dma_start_ex(chan, src, dst, next, ctrl, &prev);
+	if (sr < 0) {
+		if (sr == -1)	/* -2: the channel is known to be stuck, which was logged when it got stuck */
+			LOGNOW("me_csc: dma %s: not started\n", what);
 		return -1;
 	}
 	t0 = now_us();
@@ -513,6 +537,7 @@ static int ed_alloc(void)
 		return -1;
 	}
 	a = (phys + 63u) & ~63u;
+
 	ed_raw = (mu32)p;
 	ed_stage = a;
 	LOGNOW("me_csc: chunk blocks in the ME's eDRAM at %08X..%08X and %08X..%08X\n", a, a + ED_BYTES - 1, a + ED_BYTES,
@@ -596,6 +621,15 @@ struct env {
 	unsigned int bad;
 };
 
+static int slot_read(const char *what, mu32 me_addr, mu32 *out, int quiet);
+static int slot_write(const char *what, mu32 me_addr, mu32 value);
+
+/* The per-chunk slot check no longer goes through DMACPlus (see slot_read()), so a dead DMA window to the ME is not
+ * noticed by it any more. It is noticed where the window is used: a row copy (or the first allocation's copy) that
+ * times out sets this, which makes env_sample() report ENV_DMA until me_open() has seen the window answer again.
+ * That reuses the whole pause / probe / settle recovery below. */
+static int win_dead;
+
 static struct env pz;		/* the last sample while paused */
 static mu32 pz_t;		/* when it last differed from the one before */
 
@@ -624,14 +658,18 @@ static void env_sample(struct env *e)
 	e->wit = rd(ME_CORE_WITNESS_UNC);
 	if (mods_snapshot(mods_cur, &e->nmods, &e->msum) < 0)
 		e->nmods = e->msum = 0xFFFFFFFFu;
-	if (me_read_word("slot check", slot_addr, &e->slot, 1) < 0)
+	/* Not while the core image differs from the one injected into: that ME is being (re)loaded, nothing is asked of
+	 * it until it has been stable for SETTLE_US (paused_poll() reads the slot then). */
+	if (e->wit != witness0)
+		e->bad |= ENV_WITNESS;
+	else if (slot_read("slot check", slot_addr, &e->slot, 1) < 0)
 		e->bad |= ENV_DMA;
 	else if (e->slot != code_entry)
 		e->bad |= ENV_SLOT;
-	if (e->wit != witness0)
-		e->bad |= ENV_WITNESS;
 	if (e->nmods != mods_n || e->msum != mods_sum)
 		e->bad |= ENV_MODULES;
+	if (win_dead && !(e->bad & ENV_WITNESS))
+		e->bad |= ENV_DMA;
 }
 
 #if UVC_DEBUG
@@ -670,7 +708,7 @@ static void env_log(const char *what, const struct env *e)
 	LOGNOW("me_csc: %s: witness %08X (injected under %08X), slot %08X at ME %08X (ours %08X), modules %u sum %08X "
 	       "(then %u sum %08X) [%s%s%s%s]\n", what, e->wit, witness0, e->slot, slot_addr, code_entry, e->nmods,
 	       e->msum, mods_n, mods_sum, (e->bad & ENV_WITNESS) ? " image" : "", (e->bad & ENV_SLOT) ? " slot" : "",
-	       (e->bad & ENV_MODULES) ? " modules" : "", (e->bad & ENV_DMA) ? " slot-unreadable" : "");
+	       (e->bad & ENV_MODULES) ? " modules" : "", (e->bad & ENV_DMA) ? (win_dead ? " dma-window-dead" : " slot-unreadable") : "");
 }
 #else
 static inline void mods_log_diff(void) { }
@@ -685,16 +723,12 @@ static inline void env_log(const char *what, const struct env *e) { (void)what; 
  * (MIST: "the corresponding bit in the bus clock enable register must first be set locally", on the ME). The ME
  * samples (me-dmacplus-*, me-sharing-drawing) all write 0xBC100050 = 0F / 1F from ME code before using DMACPlus.
  *
- * One probe per pause: our own ME code is run through Sony's call with no job (seq 0). It reports the ME's view of
- * 0xBC100050/40/58/4C/70 and ORs ME_CLK_BITS into the ME's 0xBC100050. Then the slot is read again. Only done when
- * the single thing that changed is "slot unreadable": same core image, same modules, so slot 13 is still ours
- * (the SC never saw the slot change; a reloaded ME would show a different witness). The call has no timeout; if
- * slot 13 were gone it would not return (the debug build's watchdog says so).
+ * So our own ME code is run through Sony's call with no job (seq 0). It reports the ME's view of
+ * 0xBC100050/40/58/4C/70 and ORs ME_CLK_BITS into the ME's 0xBC100050. Then the slot is read again. Slot 13 must
+ * hold our code: me_open() sees to that first, without needing the window.
  */
 #define ME_CLK_BITS	0x0000001Fu
-static int probed;
-
-static void me_probe(void)
+static int me_probe(void)
 {
 	volatile struct csc_mbx *m = MBX;
 	mu32 t0, cur = 0;
@@ -724,6 +758,156 @@ static void me_probe(void)
 	LOGNOW("me_csc: probe: the DMA window %s (slot reads %08X, ours %08X)\n", rd_ok ? "ANSWERS again" : "is still dead",
 	       cur, code_entry);
 	log_dump("after probe");
+	return rd_ok ? 0 : -1;
+}
+
+/*
+ * Reaching slot 13 while the DMACPlus window is dead.
+ *
+ * A game that has not (yet) touched the ME leaves the ME's own bus clock enable at 07, as its reset stub wrote it:
+ * DMACPlus cannot reach the ME's memory, so our code cannot be injected that way, and the clock can only be set by
+ * code running on the ME. The way in is one of Sony's own ME commands. Command 0x6A of the PSP-1000 ME image
+ * (syscall table entry 0x88346AC0, analysis/meimg) is, in full:
+ *
+ *	lw v1, 0x78(a1); move v0, zero; jr ra; sw v1, 0(a0)
+ *
+ * It copies one word between two addresses the caller chooses, as the ME sees them: the ME's eDRAM included, with no
+ * DMACPlus, no reset and no ME state changed. Sent through sceMeCore it takes its turn with the game's calls like any
+ * other command. With it the slot is read and written, our code runs, and our code sets the ME's clock.
+ */
+#define ME_CMD_COPY_WORD	0x6A
+#define ME_COPY_SRC_OFF		0x78u
+#define ME_COPY_HANDLER_UNC	0xA8346AC0u
+
+/* Only with the image this was read from, the handler's code as read, and an ME that is out of reset and clocked
+ * (a call to an ME that is not would never return). */
+static int me_rpc_usable(void)
+{
+	return rd(ME_CORE_WITNESS_UNC) == WITNESS_IMG &&
+	       rd(ME_COPY_HANDLER_UNC) == 0x8CA30078u && rd(ME_COPY_HANDLER_UNC + 4) == 0x00001021u &&
+	       rd(ME_COPY_HANDLER_UNC + 8) == 0x03E00008u && rd(ME_COPY_HANDLER_UNC + 12) == 0xAC830000u &&
+	       !(rd(RESET_REG) & 0x04u) && (rd(ME_CLK_REG) & 0x01u);
+}
+
+/* *dst = *src, both uncached addresses in the ME's view. */
+static int me_rpc_copy(mu32 dst, mu32 src)
+{
+	return sceMeCore_driver_FA398D71(ME_CMD_COPY_WORD, (int)dst, (int)(src - ME_COPY_SRC_OFF), 0, 0, 0, 0, 0, 0);
+}
+
+static int me_rpc_peek_q(mu32 me_addr, mu32 *out, int quiet)
+{
+	volatile struct csc_mbx *m = MBX;
+	int ret;
+
+	m->rb[0] = 0xA5A5A5A5u;
+	SYNC();
+	ret = me_rpc_copy(UNCACHED(&mbx->rb[0]), 0xA0000000u | me_addr);
+	if (ret != 0 || m->rb[0] == 0xA5A5A5A5u) {
+		if (!quiet)
+			LOGNOW("me_csc: ME command 0x%X (read %08X) returned %08X, no data\n", ME_CMD_COPY_WORD, me_addr,
+			       ret);
+		return -1;
+	}
+	*out = m->rb[0];
+	return 0;
+}
+
+static int me_rpc_peek(mu32 me_addr, mu32 *out)
+{
+	return me_rpc_peek_q(me_addr, out, 0);
+}
+
+/*
+ * One word of ME memory, for the checks that run while the game runs (the per-chunk slot check, the re-injection).
+ * On the image the ME command 0x6A exists in (PSP-1000) it is read with that command: Sony's locked ME call, which
+ * takes its turn with the game's own calls and touches no DMACPlus channel. The Me2Sc channel (0xBC8001A0) is
+ * shared with Sony's sceDmacplus and the video codec, and our transfers on it, repeated per chunk while the codec
+ * runs, are what the cinematic logs show wedging it. If the ME is not usable for a call (in reset, clock off) the
+ * word is reported unreadable WITHOUT any DMACPlus access. Other images have no command 0x6A to rely on: they read
+ * through the Me2Sc channel as before.
+ */
+static int slot_read(const char *what, mu32 me_addr, mu32 *out, int quiet)
+{
+	if (rd(ME_CORE_WITNESS_UNC) == WITNESS_IMG) {
+		if (!me_rpc_usable())
+			return -1;
+		return me_rpc_peek_q(me_addr, out, quiet);
+	}
+	return me_read_word(what, me_addr, out, quiet);
+}
+
+static int me_rpc_poke(mu32 me_addr, mu32 value)
+{
+	volatile struct csc_mbx *m = MBX;
+	mu32 back = 0;
+
+	m->inj[0] = value;
+	SYNC();
+	if (me_rpc_copy(0xA0000000u | me_addr, UNCACHED(&mbx->inj[0])) != 0 || me_rpc_peek(me_addr, &back) < 0)
+		return -1;
+	return back == value ? 0 : -1;
+}
+
+/* The counterpart of slot_read(): ME command 0x6A on the PSP-1000 image, the Sc2Me channel elsewhere. */
+static int slot_write(const char *what, mu32 me_addr, mu32 value)
+{
+	if (rd(ME_CORE_WITNESS_UNC) == WITNESS_IMG)
+		return me_rpc_usable() ? me_rpc_poke(me_addr, value) : -1;
+	return me_write_word(what, me_addr, value);
+}
+
+/*
+ * Slot 13 holding our code, and the ME's clock set, whatever state the DMACPlus window is in. Returns 0 once the
+ * window answers.
+ */
+static int me_open(void)
+{
+	mu32 cur = 0;
+
+	if (!me_rpc_usable())
+		return -1;
+	watchdog_start();	/* these calls have no timeout either */
+	if (me_rpc_peek(slot_addr, &cur) < 0)
+		return -1;
+	if (cur != code_entry) {
+		/* only an unused slot (0) or what the very first injection found is ever overwritten */
+		if (slot_first_valid && cur != 0 && cur != slot_first) {
+			LOGNOW("me_csc: slot %d holds %08X, the first injection found %08X: not overwritten\n",
+			       SYSCALL_SLOT, cur, slot_first);
+			return -1;
+		}
+		if (slot_first_valid) {
+			if (reinject_session >= MAX_REINJECT) {
+				LOGNOW("me_csc: the ME was reloaded too many times, not injected again\n");
+				return -1;
+			}
+			reinjects++;
+			reinject_session++;
+		} else {
+			slot_first = cur;
+			slot_first_valid = 1;
+		}
+		slot_orig = cur;
+		slot_orig_valid = 1;
+		/* a fresh ME: its heap is new and its 0xBCC00000 block is back at the default */
+		pre_drop();
+		ed_cur = 0;
+		ed_raw = ed_stage = 0;
+		MBX->qb[6] = 0;
+		quiet_logged = 0;
+		LOGNOW("me_csc: slot %d at ME %08X holds %08X, writing %08X with ME command 0x%X\n", SYSCALL_SLOT,
+		       slot_addr, cur, code_entry, ME_CMD_COPY_WORD);
+		injected = 1;
+		if (me_rpc_poke(slot_addr, code_entry) < 0) {
+			LOGNOW("me_csc: the slot write did not stick\n");
+			return -1;
+		}
+	}
+	if (me_probe() < 0)
+		return -1;
+	win_dead = 0;
+	return 0;
 }
 
 /* The ME changed under us: nothing is triggered and its SRAM is not written until it is stable again. */
@@ -758,7 +942,6 @@ static void env_accept(const struct env *e, const char *how)
 	mods_sum = e->msum;
 	memcpy(mods_base, mods_cur, sizeof(mods_base));
 	state = 1;
-	probed = 0;
 	LOGNOW("me_csc: ME stable again (%s): chunks are converted by the ME again; re-injections so far %u, "
 	       "pauses %u\n", how, reinjects, pauses);
 }
@@ -774,15 +957,14 @@ static int paused_poll(void)
 	if ((pz.bad & ENV_DMA) && (mu32)(t - dma_retry_at) >= 0x80000000u)
 		return ME_CSC_ERR_PAUSED;
 	env_sample(&e);
-	if ((e.bad & ENV_DMA) && !probed) {
-		/* the core image is what says the slot is still ours; a changed module list does not move it */
+	if (e.bad & ENV_DMA) {
+		/* once per DMA_RETRY_US. The core image must be the one we know and no job of ours may be running. */
 		if (!(e.bad & ENV_WITNESS) && !busy) {
-			probed = 1;
-			me_probe();
-			env_sample(&e);
+			if (me_open() == 0)
+				env_sample(&e);
 		} else {
-			LOGNOW("me_csc: probe not run: bad=%X busy=%d witness %08X (injected under %08X)\n", e.bad, busy,
-			       e.wit, witness0);
+			LOGNOW("me_csc: window not reopened: bad=%X busy=%d witness %08X (injected under %08X)\n", e.bad,
+			       busy, e.wit, witness0);
 		}
 	}
 	if (e.bad & ENV_DMA)
@@ -816,7 +998,7 @@ static int paused_poll(void)
 		LOGNOW("me_csc: ME core image %08X -> %08X, slot %d is now at ME %08X\n", witness0, e.wit, SYSCALL_SLOT,
 		       new_slot);
 		slot_addr = new_slot;
-		if (me_read_word("slot read (new image)", slot_addr, &e.slot, 0) < 0) {
+		if (slot_read("slot read (new image)", slot_addr, &e.slot, 0) < 0) {
 			dma_retry_at = now_us() + DMA_RETRY_US;
 			pz_t = t;
 			pz.bad |= ENV_DMA;
@@ -824,7 +1006,7 @@ static int paused_poll(void)
 		}
 	}
 	if (e.slot == code_entry) {
-		env_accept(&e, "slot 13 still holds our word, the ME was not reloaded");
+		env_accept(&e, "slot 13 holds our word");
 		return 0;
 	}
 #if REINJECT_AFTER_RELOAD
@@ -844,9 +1026,9 @@ static int paused_poll(void)
 	slot_orig = e.slot;
 	slot_orig_valid = 1;
 	injected = 1;
-	if (me_write_word("slot re-inject", slot_addr, code_entry) < 0)
-		return env_fail("the re-injection DMA did not complete");
-	if (me_read_word("slot re-inject read-back", slot_addr, &rbv, 0) < 0 || rbv != code_entry)
+	if (slot_write("slot re-inject", slot_addr, code_entry) < 0)
+		return env_fail("the re-injection write did not complete");
+	if (slot_read("slot re-inject read-back", slot_addr, &rbv, 0) < 0 || rbv != code_entry)
 		return env_fail("the re-injected word did not stick");
 	pre.valid = 0;
 	ed_cur = 0;
@@ -881,18 +1063,9 @@ static inline void log_me_state(const char *why)
 
 /* A failed setup is tried again (state stays 0; the blocks, the code copy and whatever was learnt about the
  * slot are kept): the ME's DMA window is closed for a while around the game's menu -> game transition. */
-static int early_mode;		/* setup() called from me_csc_early_poll(): no ME restart, no backoff, little logging */
-static int early_polls;
 static int setup_fail(const char *what)
 {
 	mu32 t = now_us();
-
-	if (early_mode) {
-		if (early_polls == 1)
-			LOGNOW("me_csc: early setup not possible now (%s); tried again about once a second while no stream runs\n", what);
-		state = 0;
-		return ME_CSC_ERR_NOT_READY;
-	}
 
 	setup_tries++;
 	setup_retry_gap = setup_retry_gap ? setup_retry_gap * 2 : SETUP_RETRY_US;
@@ -905,372 +1078,11 @@ static int setup_fail(const char *what)
 	return ME_CSC_ERR_NOT_READY;
 }
 
-/*
- * Clock restart: the way back when the ME's DMA window is dead at setup (the game's own ME load leaves the ME's
- * bus clock enable at 07, and our ME code cannot be injected without the window).
- *
- * This is Sony's own ME restart, step for step, not a bare reset. The firmware does it at every suspend/resume
- * (me_wrapper.prx: sub_01934 on the suspend event, sub_01AF0 + sub_01C30 + sub_01BA0 on the resume events,
- * analysis/decompiled/me_wrapper.c) and the game survives it:
- *
- *  suspend  700 = FFFFFFFF; mailbox 600 = 0x18F, 608 = save buffer (SysMemForKernel FDC97D28), 60C = its size
- *           (D3CA555C); interrupt the ME. The ME's ME_SUSPEND (analysis/meimg, 0x883002E4) stores its clock register
- *           in 704, writes the dcache back and invalidates it, copies its 2 MB RAM to the buffer, writes the cache
- *           back again, sets 700 = FFFFFFFE and halts. Then the SC asserts the ME reset and drops the ME bus clock.
- *  resume   ME reset asserted, ME bus clock on; the reset-vector stub in SRAM at 0xBFC00040 gets the buffer address
- *           in its words at 0x60 / 0x64 / 0x68; 700 = FFFFFFFD; the ME reset is released. The stub's a0 >= 0x88400000
- *           makes the ME take its restart path: RAM comes back from the buffer, BC100050 = [704], main loop.
- *           The ME writes 700 = FFFFFFFC when the RAM is back; the SC then sets 700 = 0.
- *
- * The earlier restarts here only pulsed the ME reset (MIST style, [71C] = 0) with the ME idle. The ME has its own
- * data cache, and the command loop writes back only the main-RAM range after a command: dirty lines of the ME's
- * private RAM (the decoder contexts of the game's voice decoding live there) were thrown away by the reset.
- * That is what silenced the voices and killed the game a few seconds later. Sony's suspend writes everything back
- * first, so nothing is lost.
- *
- * The only change to Sony's sequence: 704 gets 0x1F ORed in between suspend and resume. 704 is the value the ME
- * writes into its own bus clock enable when it restarts (restart path, 0x88300188); Sony saves 07 there. 0x1F is
- * what the ME-side DMACPlus samples use and what the probe proved opens the window.
- *
- * Not touched, because the game did not change them: VME and AVC reset, AVC power, mirror 0xBFC00718.
- * Sony's resume releases VME/AVC reset and re-asserts AVC again from 718; the net effect is nothing, so it is
- * left out here.
- *
- * Done only when nothing decodes (AVC power off, mirror 718 zero, no job of ours running) and only under the
- * firmware's ME call lock, at most once per module run. If anything does not match what the firmware's code
- * leads to expect (stub words in SRAM, size and address of the save buffer) nothing is touched and it is logged.
- */
-#define ME_RESTART_CLK		0x0000001Fu
-#define RESET_REG		0xBC10004Cu
-#define ME_CLK_REG		0xBC100050u
-#define ME_SRAM_700		0xBFC00700u
-#define ME_SRAM_71C		0xBFC0071Cu
-#define ME_CMD_SUSPEND		0x0000018Fu
-#define ME_ST_SUSPENDING	0xFFFFFFFFu
-#define ME_ST_SUSPENDED		0xFFFFFFFEu
-#define ME_ST_RESUMING		0xFFFFFFFDu
-#define ME_ST_RESUMED		0xFFFFFFFCu
-#define ME_SUSPEND_TIMEOUT_US	3000000u
-#define ME_RESUME_TIMEOUT_US	3000000u
-#define ME_SETTLE_US		30000u	/* after FFFFFFFC the ME still clears the buffer and sets up its interrupts */
-static int clock_restart_tried;
-
-static int clock_restart_allowed(void)
-{
-	mu32 avc = rd(0xBC100070u), mirror = rd(0xBFC00718u);
-
-	if (clock_restart_tried) {
-		LOGNOW("me_csc: clock restart: not again (already tried once)\n");
-		return 0;
-	}
-	if (busy || (avc & 0x04u) || mirror != 0) {
-		LOGNOW("me_csc: clock restart: NOT done, something may be decoding (busy=%d avcpower(70)=%08X 718=%08X)\n",
-		       busy, avc, mirror);
-		return 0;
-	}
-	return 1;
-}
-
-/*
- * The firmware's ME call lock. Every ME call of the system (the game's audio and video decoders included) goes
- * through sceMeCore_driver_FA398D71, which locks the mutex "SceMediaEngineRpc", writes the command into the
- * mailbox at 0xBFC00600, interrupts the ME, sleeps until it answers, reads the result and unlocks
- * (analysis/decompiled/me_wrapper.c). Holding that mutex therefore means: no ME call is in flight and none can
- * start. The earlier restarts did not hold it. The log of the run in which the voices were missing shows the
- * mailbox at the restart still carrying the game's command 0x100 with its buffers: the ME CPU was reset under a
- * call the game was waiting on, the game's reply never came, its voice decoding stopped and, a little later,
- * the thread waiting on it hung while the music (not decoded on the ME) kept playing.
- */
-#define RPC_MUTEX_NAME		"SceMediaEngineRpc"
-#define RPC_LOCK_TIMEOUT_US	1000000u
-static int kp_ok(const void *p, u32 bytes)
-{
-	u32 a = (u32)p & 0x1FFFFFFFu;
-
-	return p != NULL && a >= 0x08000000u && a + bytes <= 0x0C000000u && a + bytes >= a;
-}
-
-/* Walk a module's export tables for the function with this NID (as src/audio.c does). */
-static void *find_export(const SceModule *m, const char *lib, u32 nid)
-{
-	u32 off = 0;
-
-	if (m == NULL || !kp_ok(m->ent_top, 16) || m->ent_size == 0 || m->ent_size > 0x2000)
-		return NULL;
-	while (off + sizeof(SceLibraryEntryTable) <= m->ent_size) {
-		const SceLibraryEntryTable *e = (const SceLibraryEntryTable *)((const u8 *)m->ent_top + off);
-		u32 total, i;
-		const u32 *tbl;
-
-		if (e->len == 0)
-			break;
-		if (kp_ok(e->libname, 1) && strcmp(e->libname, lib) == 0 && kp_ok(e->entrytable, 8)) {
-			total = (u32)e->stubcount + (u32)e->vstubcount;
-			tbl = (const u32 *)e->entrytable;
-			if (kp_ok(tbl, total * 8)) {
-				for (i = 0; i < e->stubcount; i++)
-					if (tbl[i] == nid)
-						return (void *)tbl[total + i];
-			}
-		}
-		off += (u32)e->len * 4;
-	}
-	return NULL;
-}
-
-static void *tm_export(const SceModule *m, u32 nid)
-{
-	void *f = find_export(m, "ThreadManForKernel", nid);
-
-	return f ? f : find_export(m, "ThreadManForUser", nid);
-}
-
-static int mutex_api_resolve(void)
-{
-	const SceModule *m;
-
-	if (k_lock_mutex && k_unlock_mutex && k_refer_mutex && k_idlist)
-		return 0;
-	m = sceKernelFindModuleByName("sceThreadManager");
-	k_lock_mutex = (lock_mutex_fn)tm_export(m, 0xB011B11Fu);
-	k_unlock_mutex = (unlock_mutex_fn)tm_export(m, 0x6B30100Fu);
-	k_refer_mutex = (refer_mutex_fn)tm_export(m, 0xA9C2CB9Au);
-	k_idlist = (idlist_fn)tm_export(m, 0x94416130u);
-	LOGNOW("me_csc: thread manager (module %s): LockMutex %08X UnlockMutex %08X ReferMutexStatus %08X GetThreadmanIdList %08X\n",
-	       m ? "found" : "NOT found", (u32)k_lock_mutex, (u32)k_unlock_mutex, (u32)k_refer_mutex, (u32)k_idlist);
-	return (k_lock_mutex && k_unlock_mutex && k_refer_mutex && k_idlist) ? 0 : -1;
-}
-
-static SceUID rpc_mutex = -1;
-static int rpc_mutex_searched;
-
-static SceUID rpc_mutex_find(void)
-{
-	static SceUID ids[64];
-	struct { SceSize size; char name[32]; unsigned int rest[20]; } info;
-	static const SceSize sizes[3] = { sizeof(info), 56, 48 };
-	int type, n, cnt, k, a;
-
-	if (rpc_mutex >= 0 || rpc_mutex_searched)
-		return rpc_mutex;
-	rpc_mutex_searched = 1;
-	if (mutex_api_resolve() < 0) {
-		LOGNOW("me_csc: the thread manager does not export the mutex functions needed\n");
-		return -1;
-	}
-	/* the id type of mutexes differs between SDK headers, so every threadman type is tried; an id of another type
-	 * is simply refused by sceKernelReferMutexStatus */
-	for (type = 2; type <= 20; type++) {
-		cnt = 0;
-		n = k_idlist(type, ids, 64, &cnt);
-		if (n < 0 || cnt <= 0)
-			continue;
-		if (cnt > 64)
-			cnt = 64;
-		for (k = 0; k < cnt; k++) {
-			for (a = 0; a < 3; a++) {
-				memset(&info, 0, sizeof(info));
-				info.size = sizes[a];
-				if (k_refer_mutex(ids[k], &info) < 0)
-					continue;
-				info.name[31] = 0;
-				if (strcmp(info.name, RPC_MUTEX_NAME) == 0) {
-					rpc_mutex = ids[k];
-					LOGNOW("me_csc: ME call lock \"%s\" found: uid 0x%08X (threadman type %d)\n", RPC_MUTEX_NAME,
-					       rpc_mutex, type);
-					return rpc_mutex;
-				}
-				break;	/* a valid mutex, not ours */
-			}
-		}
-	}
-	LOGNOW("me_csc: ME call lock \"%s\" NOT found among the threadman objects\n", RPC_MUTEX_NAME);
-	return -1;
-}
-
-/* The firmware's ME save area: SysMemForKernel FDC97D28 returns its address, D3CA555C its size (me_wrapper.prx
- * calls both with no argument right before it suspends the ME). Looked up in the export table of the system
- * memory manager like the mutex functions: a missing NID only disables the restart. */
-typedef u32 (*sysmem_get_fn)(void);
-
-static int me_save_area(mu32 *addr, mu32 *size)
-{
-	const SceModule *m = sceKernelFindModuleByName("sceSystemMemoryManager");
-	sysmem_get_fn fa = (sysmem_get_fn)find_export(m, "SysMemForKernel", 0xFDC97D28u);
-	sysmem_get_fn fs = (sysmem_get_fn)find_export(m, "SysMemForKernel", 0xD3CA555Cu);
-	mu32 raw, sz, phys;
-
-	LOGNOW("me_csc: ME save area exports (sysmem %s): FDC97D28 %08X D3CA555C %08X\n", m ? "found" : "NOT found",
-	       (unsigned int)(uintptr_t)fa, (unsigned int)(uintptr_t)fs);
-	if (fa == NULL || fs == NULL)
-		return -1;
-	raw = (mu32)fa();
-	sz = (mu32)fs();
-	phys = PHYS(raw);
-	LOGNOW("me_csc: ME save area: address %08X, size %08X (the ME's own 71C reads %08X)\n", raw, sz,
-	       rd(ME_SRAM_71C));
-	/* the ME takes its restart path only for a buffer at or above 0x88400000 (physical 0x08400000); the ME's RAM
-	 * is 2 MB and the copy is done in whole cache lines */
-	if (phys < 0x08400000u || sz == 0 || sz > 0x00200000u || (sz & 63u) != 0 || (phys & 63u) != 0 ||
-	    phys + sz > 0x0C000000u || phys + sz < phys) {
-		LOGNOW("me_csc: ME save area rejected (outside what the ME's restart path accepts)\n");
-		return -1;
-	}
-	*addr = 0x80000000u | phys;	/* as sub_01AF0 passes it to the stub */
-	*size = sz;
-	return 0;
-}
-
-/* The reset-vector stub Sony copies into SRAM (the first 0xD4 bytes of me_wrapper's text, relocated). Its words at
- * 0x60 / 0x64 / 0x68 take the buffer address; the rest must be what that template holds, or the restart is not
- * done: this is the code the ME runs first, and a wrong guess would leave the ME dead under the game. */
-static int me_stub_ok(void)
-{
-	mu32 w60 = rd(0xBFC00060u), w64 = rd(0xBFC00064u), w68 = rd(0xBFC00068u), w_ra0 = rd(0xBFC00100u),
-	     w_ra1 = rd(0xBFC00104u);
-	int ok = rd(0xBFC00040u) == 0x3C02BC10u && rd(0xBFC0006Cu) == 0x3C07BC10u && rd(0xBFC00070u) == 0xACE90040u &&
-		 rd(0xBFC00074u) == 0x24090007u && rd(0xBFC00078u) == 0xACE90050u && rd(0xBFC00108u) == 0x3C1D8840u &&
-		 (w60 >> 16) == 0x2409u && (w64 >> 16) == 0x3C04u && (w68 >> 16) == 0x3484u &&
-		 (w_ra0 >> 16) == 0x3C1Fu && (w_ra1 >> 16) == 0x27FFu;
-
-	if (!ok)
-		LOGNOW("me_csc: reset-vector stub in SRAM is not the expected one: 40=%08X 60=%08X 64=%08X 68=%08X 6C=%08X "
-		       "70=%08X 74=%08X 78=%08X 100=%08X 104=%08X 108=%08X\n", rd(0xBFC00040u), w60, w64, w68,
-		       rd(0xBFC0006Cu), rd(0xBFC00070u), rd(0xBFC00074u), rd(0xBFC00078u), w_ra0, w_ra1, rd(0xBFC00108u));
-	return ok;
-}
-
-/* read-modify-write of a sysreg word with interrupts off, as LOWIO's sub_001B8 / sub_004B8 do it */
-static void sysreg_rmw(mu32 reg, mu32 mask, int set)
-{
-	u32 intr = sceKernelCpuSuspendIntr();
-	mu32 v = MH(reg);
-
-	MH(reg) = set ? (v | mask) : (v & ~mask);
-	SYNC();
-	sceKernelCpuResumeIntr(intr);
-}
-
-/* wait for the ME's status word; 0 = reached, -1 = timeout */
-static int me_wait_700(mu32 want, mu32 timeout_us, mu32 *took_us)
-{
-	mu32 t0 = now_us();
-
-	for (;;) {
-		if (rd(ME_SRAM_700) == want) {
-			*took_us = (mu32)(now_us() - t0);
-			return 0;
-		}
-		if ((mu32)(now_us() - t0) >= timeout_us) {
-			*took_us = (mu32)(now_us() - t0);
-			return -1;
-		}
-		sceKernelDelayThread(200);
-	}
-}
-
-static int clock_restart(void)
-{
-	mu32 buf, size, took, a;
-
-	if (!clock_restart_allowed())
-		return -1;
-	/* No restart without the firmware's ME call lock: a call in flight would never be answered. Waiting for the
-	 * lock waits for such a call to finish; the game's next call then waits for us. */
-	if (rpc_mutex_find() < 0) {
-		LOGNOW("me_csc: clock restart: NOT done, the ME call lock is unknown and a restart under a running call "
-		       "would lose it\n");
-		clock_restart_tried = 1;
-		return -1;
-	}
-	if (me_save_area(&buf, &size) < 0) {
-		LOGNOW("me_csc: clock restart: NOT done, the ME save area is not known; nothing was touched\n");
-		clock_restart_tried = 1;
-		return -1;
-	}
-	if (!me_stub_ok()) {
-		LOGNOW("me_csc: clock restart: NOT done, nothing was touched\n");
-		clock_restart_tried = 1;
-		return -1;
-	}
-	{
-		SceUInt tmo = RPC_LOCK_TIMEOUT_US;
-		int lr = k_lock_mutex(rpc_mutex, 1, &tmo);
-
-		if (lr < 0) {
-			LOGNOW("me_csc: clock restart: NOT done, the ME call lock was not obtained (0x%08X): an ME call is "
-			       "still running; tried again at the next attempt\n", lr);
-			return -1;
-		}
-	}
-	clock_restart_tried = 1;
-	LOGNOW("me_csc: clock restart: ME call lock held, mailbox command %08X, no call in flight\n", rd(0xBFC00600u));
-	log_dump("before restart");
-
-	/* ---- suspend: sub_01934 ---- */
-	MH(ME_SRAM_700) = ME_ST_SUSPENDING;
-	MH(0xBFC00600u) = ME_CMD_SUSPEND;
-	MH(0xBFC00608u) = buf;
-	MH(0xBFC0060Cu) = size;
-	for (a = 0xBFC00610u; a <= 0xBFC00624u; a += 4)
-		MH(a) = 0;
-	SYNC();
-	(void)rd(0xBFC00624u);
-	MH(0xBC100044u) = 1;	/* sceSysregInterruptToOther: the ME's interrupt */
-	SYNC();
-	if (me_wait_700(ME_ST_SUSPENDED, ME_SUSPEND_TIMEOUT_US, &took) < 0) {
-		LOGNOW("me_csc: clock restart: the ME did not answer the suspend command within %u ms (700=%08X); the ME "
-		       "was not reset\n", ME_SUSPEND_TIMEOUT_US / 1000, rd(ME_SRAM_700));
-		log_dump("suspend timeout");
-		k_unlock_mutex(rpc_mutex, 1);
-		return -1;
-	}
-	LOGNOW("me_csc: clock restart: the ME suspended itself in %u us (cache written back, RAM saved to %08X, %u bytes)\n",
-	       took, buf, size);
-	sysreg_rmw(RESET_REG, 0x04u, 1);	/* sceSysregMeResetEnable */
-	sysreg_rmw(ME_CLK_REG, 0x01u, 0);	/* sceSysregMeBusClockDisable */
-	log_dump("after suspend");
-
-	/* ---- the one change: the clock value the ME writes into its own bus clock enable when it restarts ---- */
-	LOGNOW("me_csc: clock restart: 704 = %08X, ORed with %08X; 71C = %08X\n", rd(ME_SRAM_704), ME_RESTART_CLK,
-	       rd(ME_SRAM_71C));
-	MH(ME_SRAM_704) = rd(ME_SRAM_704) | ME_RESTART_CLK;
-	SYNC();
-
-	/* ---- resume: sub_01AF0 / sub_01C30 ---- */
-	sysreg_rmw(RESET_REG, 0x04u, 1);	/* ME held in reset */
-	sysreg_rmw(ME_CLK_REG, 0x01u, 1);	/* sceSysregMeBusClockEnable */
-	MH(0xBFC00060u) = 0x24090000u | (rd(0xBC100040u) & 3u);
-	MH(0xBFC00064u) = 0x3C040000u | (buf >> 16);
-	MH(0xBFC00068u) = 0x34840000u | (buf & 0xFFFFu);
-	SYNC();
-	sceKernelDcacheWritebackInvalidateAll();
-	MH(ME_SRAM_700) = ME_ST_RESUMING;
-	SYNC();
-	sysreg_rmw(RESET_REG, 0x04u, 0);	/* sceSysregMeResetDisable: the ME runs its stub */
-	if (me_wait_700(ME_ST_RESUMED, ME_RESUME_TIMEOUT_US, &took) < 0) {
-		LOGNOW("me_csc: clock restart: the ME did not report its RAM restored within %u ms (700=%08X). The ME may be "
-		       "dead; the game's next ME call will hang.\n", ME_RESUME_TIMEOUT_US / 1000, rd(ME_SRAM_700));
-		log_dump("resume timeout");
-		k_unlock_mutex(rpc_mutex, 1);
-		return -1;
-	}
-	LOGNOW("me_csc: clock restart: the ME reports its RAM restored after %u us\n", took);
-	sceKernelDelayThread(ME_SETTLE_US);
-	MH(ME_SRAM_700) = 0;	/* sub_01BA0 */
-	SYNC();
-	log_hw("after restart");
-	log_dump("after restart");
-	k_unlock_mutex(rpc_mutex, 1);
-	LOGNOW("me_csc: clock restart: ME call lock released\n");
-	return 0;
-}
-
 static int setup(void)
 {
 	mu32 w = rd(ME_CORE_WITNESS_ADDR), base, rbv = 0;
 	unsigned int words = (unsigned int)(me_csc_blob_end - me_csc_blob_start), i, bad = 0;
-	unsigned int size = sizeof(struct csc_mbx) + STAGING_WORDS * 4 + MASK_BYTES + 64;
+	unsigned int size = sizeof(struct csc_mbx) + STAGING_BYTES + 64;
 	volatile mu32 *dst;
 
 	LOGNOW("me_csc: setup: witness %08X, ME blob %u words, slot %d\n", w, words, SYSCALL_SLOT);
@@ -1285,7 +1097,7 @@ static int setup(void)
 
 	/* mailbox + staging (kept across attempts: the code in the slot may point into the code block) */
 	if (blk_uid < 0) {
-		blk_uid = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_me_csc", PSP_SMEM_High, size,
+		blk_uid = sceKernelAllocPartitionMemory(UVC_ALLOC_PARTITION, "uvc_me_csc", PSP_SMEM_High, size,
 							NULL);
 		if (blk_uid < 0) {
 			LOGNOW("me_csc: alloc %u bytes: 0x%08X\n", size, blk_uid);
@@ -1300,15 +1112,15 @@ static int setup(void)
 	dst = (volatile mu32 *)UNCACHED(base);
 	for (i = 0; i < (size - 64) / 4; i++)
 		dst[i] = 0;
-	/* the YUY2 parity mask behind the staging buffer: 0 for even elements (U), 0xFFFF for odd ones (V) */
-	mask_phys = staging_phys + STAGING_WORDS * 4;
+	/* the YUY2 parity mask behind the DMACPlus list: 0 for even elements (U), 0xFFFF for odd ones (V) */
+	mask_phys = staging_phys + MAX_ROWS * LLI_BYTES;
 	for (i = 0; i < MASK_HALFWORDS; i++)
 		((volatile uint16_t *)(0xA0000000u | mask_phys))[i] = (i & 1) ? 0xFFFFu : 0;
 	SYNC();
 
 	/* the ME code */
 	if (code_uid < 0) {
-		code_uid = sceKernelAllocPartitionMemory(PSP_MEMORY_PARTITION_USER, "uvc_me_code", PSP_SMEM_High,
+		code_uid = sceKernelAllocPartitionMemory(UVC_ALLOC_PARTITION, "uvc_me_code", PSP_SMEM_High,
 							 words * 4 + 64, NULL);
 		if (code_uid < 0) {
 			LOGNOW("me_csc: code alloc: 0x%08X\n", code_uid);
@@ -1337,13 +1149,13 @@ static int setup(void)
 	{
 		mu32 cur = 0;
 
-		if (me_read_word("slot read", slot_addr, &cur, setup_tries > 0 || early_polls > 1) < 0) {
-			/* dead window: set the ME's clock by restarting it (only when nothing decodes), then look again */
-			if (early_mode)	/* the restart resets the ME under the game: never from the early attempts */
-				return setup_fail("the ME's slot cannot be read through DMACPlus (the ME is not reachable now)");
-			if (clock_restart() < 0 || me_read_word("slot read after restart", slot_addr, &cur, 0) < 0)
-				return setup_fail("the ME's slot cannot be read through DMACPlus (the ME is not reachable now)");
-			LOGNOW("me_csc: clock restart: the DMA window ANSWERS again, slot reads %08X\n", cur);
+		if (me_rpc_usable()) {
+			/* works with the window dead or alive, and leaves it open */
+			if (me_open() < 0)
+				return setup_fail("slot 13 could not be written, or the DMACPlus window stayed dead");
+			cur = code_entry;
+		} else if (me_read_word("slot read", slot_addr, &cur, setup_tries > 0) < 0) {
+			return setup_fail("the ME's slot cannot be read through DMACPlus (the ME is not reachable now)");
 		}
 		if (cur == code_entry) {
 			LOGNOW("me_csc: setup: slot %d at ME %08X already holds our word\n", SYSCALL_SLOT, slot_addr);
@@ -1395,11 +1207,43 @@ static int setup(void)
 	return 0;
 }
 
+/*
+ * The game's video codec. Every run in which a game played a cinematic through its AVC decoder and then hung has the
+ * decoder's power register (0xBC100070) at 7 for the whole cinematic and still at 7 when the game is stuck, while
+ * runs that got past it show 7 -> 3 right after. Our ME job drives the same VME block and DMAC the decoder runs on
+ * (it resets the VME registers, runs its own transfers, and puts the DMAC / bus-clock bits back "as found"), and
+ * nothing in the logs shows that to be safe while the decoder is alive: the earlier STUCK logs have our job in the
+ * middle of a VME run at the moment the game powers the decoder down. So while the register says the decoder is
+ * powered, nothing of ours runs: no load, no preload, no job, no slot check.
+ */
+#define CODEC_PWR_REG		0xBC100070u
+#define CODEC_PWR_ON		0x4u
+static int codec_on;
+static unsigned int codec_skips;
+
+int me_csc_codec_busy(void)
+{
+	int b = (rd(CODEC_PWR_REG) & CODEC_PWR_ON) != 0;
+
+	if (b != codec_on) {
+		codec_on = b;
+		LOGNOW("me_csc: video codec power %s (0xBC100070 = %08X): the ME is %s\n", b ? "ON" : "OFF",
+		       rd(CODEC_PWR_REG), b ? "left alone" : "used again");
+	}
+	if (b)
+		codec_skips++;
+	return b;
+}
+
 int me_csc_load(const void *src, int step, unsigned int nrows, int fmt)
 {
 	const unsigned int bpp = fmt == ME_CSC_FMT_8888 ? 4u : 2u;
 	mu32 t0;
 
+	if (me_csc_codec_busy()) {
+		pre_drop();
+		return ME_CSC_ERR_CODEC;
+	}
 	if (restart_req)
 		restart_apply();
 	if (state == 0) {
@@ -1421,16 +1265,27 @@ int me_csc_load(const void *src, int step, unsigned int nrows, int fmt)
 		return ME_CSC_ERR_NOT_READY;
 	if (!ed_stage) {
 		/* The first chunk (and the first after a reload): the block comes from the ME's heap. It is a call to the ME
-		 * like any other, so it is only made while the ME is the one we injected into. Not at setup: setup also
-		 * runs early, while the game loads, long before a stream wants the ME. */
+		 * like any other, so it is only made while the ME is the one we injected into. */
 		struct env e;
+		int r_alloc;
 
 		env_sample(&e);
 		if (e.bad) {
 			pause_enter(&e);
 			return ME_CSC_ERR_PAUSED;
 		}
-		if (ed_alloc() < 0) {
+		r_alloc = ed_alloc();
+		if (r_alloc == -2) {
+			/* the copy into the ME's eDRAM did not complete: same handling as a failed row load below */
+			win_dead = 1;
+			env_sample(&e);
+			if (e.bad) {
+				pause_enter(&e);
+				return ME_CSC_ERR_PAUSED;
+			}
+			return ME_CSC_ERR_NO_ANSWER;
+		}
+		if (r_alloc < 0) {
 			state = -1;
 			LOGNOW("me_csc: ME LOST: no memory from the ME's heap (%s). The picture stops here (no fallback).\n", FMT_NAME(fmt));
 			return ME_CSC_ERR_NOT_READY;
@@ -1464,6 +1319,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows, int fmt)
 			 * handling as a failed slot check before a trigger. */
 			struct env e;
 
+			win_dead = 1;
 			env_sample(&e);
 			if (e.bad) {
 				pause_enter(&e);
@@ -1489,7 +1345,7 @@ void me_csc_preload(const void *src, int step, unsigned int nrows, int fmt)
 	mu32 w[4], prev, dst;
 
 	if (state != 1 || busy || !ed_stage || !ed_cur || restart_req || pre.valid || nrows == 0 || nrows > MAX_ROWS ||
-	    (unsigned int)fmt >= ME_CSC_FMT_N)
+	    (unsigned int)fmt >= ME_CSC_FMT_N || me_csc_codec_busy())
 		return;
 	dst = ED_OTHER(ed_cur);
 	edram_list(src, step, nrows, bpp, dst, w);
@@ -1518,6 +1374,8 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 
 	if (state != 1 || busy || npix == 0 || npix != loaded_npix)
 		return ME_CSC_ERR_NOT_READY;
+	if (me_csc_codec_busy())
+		return ME_CSC_ERR_CODEC;
 
 	/* nothing of the chunk buffer may sit dirty in the D-cache: an eviction would overwrite the ME's pixels */
 	sceKernelDcacheWritebackInvalidateRange(dst, npix * 2 + 6 * 4);
@@ -1533,7 +1391,7 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 	m->dst = UNCACHED(dst);
 	m->npix = npix;
 	m->vm[1] = 0xA0000000u | mask_phys;
-	m->vm[3] = (mu32)loaded_fmt;		/* 0 = 8888, 1 = 5551, 2 = 565: which kernel the ME runs */
+	m->vm[3] = (mu32)loaded_fmt;		/* 0 = 8888, 1 = 5551, 2 = 565, 3 = 4444: which kernel the ME runs */
 	SYNC();
 	m->seq = seq;
 	SYNC();
@@ -1634,7 +1492,6 @@ static void restart_apply(void)
 	if (busy || state == -2)
 		return;
 	reinject_session = 0;
-	probed = 0;
 	dma_retry_at = now_us();
 	setup_retry_at = now_us();
 	if (state == -1) {
@@ -1650,39 +1507,16 @@ static void restart_apply(void)
 	}
 }
 
-/* Early injection: the DMA window to the ME is open while the game still uses the ME (logos, videos) and is
- * closed by Sony's ME power management afterwards. Once slot 13 holds our code, a later dead window is reopened
- * by the probe (ME code sets its own clock), with no ME restart under the game. Called about once a second
- * while no stream runs. */
-void me_csc_early_poll(void)
-{
-	static mu32 next;
-	mu32 t = now_us();
-	int r;
-
-	if (state != 0 || restart_req)
-		return;
-	if (next && (mu32)(t - next) >= 0x80000000u)
-		return;
-	next = t + 1000000u;
-	early_polls++;
-	early_mode = 1;
-	r = setup();
-	early_mode = 0;
-	if (r < 0) {
-		setup_tries = 0;	/* the first frame's setup is not held back by this */
-		setup_retry_gap = 0;
-		return;
-	}
-	LOGNOW("me_csc: early setup done (attempt %d): slot 13 holds our code before any stream\n", early_polls);
-}
-
 void me_csc_log_stats(void)
 {
 #if UVC_DEBUG
 	/* read-only: the ME/AVC/clock registers every report, also when no chunk was converted (a frozen game
 	 * leaves no other me_csc line, so this is what shows the hardware state at that moment) */
 	log_hw_stats();
+	if (codec_skips) {
+		LOG("  me_csc: video codec powered: %u chunk calls skipped (%s now)\n", codec_skips, codec_on ? "still on" : "off");
+		codec_skips = 0;
+	}
 	if (state == 1 && !quiet_logged && MBX->qb[6]) {
 		quiet_logged = 1;
 		LOG("  me_csc: ME 0xBCC00000 block, before 00=%08X 30=%08X 40=%08X, after 00=%08X 30=%08X 40=%08X\n",
@@ -1692,14 +1526,29 @@ void me_csc_log_stats(void)
 	if (state == 1 && st.jobs) {
 		unsigned int runs = MBX->runs;
 
-		LOG("  me_csc: %u chunks by the ME (8888 %u, 5551 %u, 565 %u; cpuid %08X); call %u us (max %u), copy wait %u us, "
+		LOG("  me_csc: %u chunks by the ME (8888 %u, 5551 %u, 565 %u, 4444 %u; cpuid %08X); call %u us (max %u), copy wait %u us, "
 		    "preload hit %u miss %u\n", st.jobs, st.jobs_fmt[ME_CSC_FMT_8888], st.jobs_fmt[ME_CSC_FMT_5551],
-		    st.jobs_fmt[ME_CSC_FMT_565], MBX->cpuid, st.wait_us / st.jobs, st.wait_max_us, st.load_us / st.jobs, st.pre_hit, st.pre_miss);
+		    st.jobs_fmt[ME_CSC_FMT_565], st.jobs_fmt[ME_CSC_FMT_4444], MBX->cpuid, st.wait_us / st.jobs, st.wait_max_us, st.load_us / st.jobs, st.pre_hit, st.pre_miss);
 		LOG("  me_csc: ME job %u ticks, entries %u, pauses %u, re-injections %u\n", st.ticks / st.jobs,
 		    runs - st.runs0, pauses, reinjects);
 		LOG("  me_csc: VME per chunk, ME ticks: register reset %u, pixel DMA in %u, kernel %u, result DMA out %u; %u runs, "
 		    "%u chunks skipped (VME busy)\n", st.t_reset / st.jobs, st.t_in / st.jobs, st.t_kern / st.jobs,
 		    st.t_out / st.jobs, st.vme_runs, st.vme_busy);
+		if (st.ticks / st.jobs) {
+			/* share of the ME job (whole job = 100%), independent of the tick rate; the rest is the loop and
+			 * set-up around the runs. us = the share of the host-measured call (an estimate: the call also holds
+			 * the RPC round trip, so the ME's real time is a little less). */
+			unsigned int tot = st.ticks / st.jobs, call = st.wait_us / st.jobs;
+			unsigned int rest = tot - (st.t_reset + st.t_in + st.t_kern + st.t_out) / st.jobs;
+#define PCT(v)	(unsigned int)((unsigned long long)(v) * 1000ull / tot / 10), (unsigned int)((unsigned long long)(v) * 1000ull / tot % 10)
+#define USE(v)	(unsigned int)((unsigned long long)(v) * call / tot)
+			LOG("  me_csc: ME job split: reset %u.%u%% | pixel DMA in %u.%u%% (~%u us) | kernel %u.%u%% (~%u us) | "
+			    "result DMA out %u.%u%% (~%u us) | other %u.%u%% | job %u ticks = call %u us\n",
+			    PCT(st.t_reset / st.jobs), PCT(st.t_in / st.jobs), USE(st.t_in / st.jobs), PCT(st.t_kern / st.jobs),
+			    USE(st.t_kern / st.jobs), PCT(st.t_out / st.jobs), USE(st.t_out / st.jobs), PCT(rest), tot, call);
+#undef PCT
+#undef USE
+		}
 		st.runs0 = runs;
 	} else if (state == 2) {
 		LOG("  me_csc: paused: the ME changed under us and is left alone until it is stable (pauses %u, "
