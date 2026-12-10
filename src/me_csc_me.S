@@ -35,7 +35,7 @@
  *  192 vm[0]    ME -> SC   0 = converted; 1 = the VME / its DMA was busy at entry (nothing touched);
  *                          0x1xx / 0x2xx / 0x3xx = a bounded wait ran out (xx: which one, see the labels)
  *  196 vm[1]    SC -> ME   ME address of the parity mask (1024 halfwords, 0 for even i, 0xFFFF for odd i)
- *  204 vm[3]    SC -> ME   source format: 0 = RGBA8888 (32-bit pixels), 1 = RGBA5551 (16-bit pixels)
+ *  204 vm[3]    SC -> ME   source format: 0 = RGBA8888 (32-bit pixels), 1 = RGBA5551, 2 = RGB565 (16-bit pixels)
  *  200..216     ME -> SC   Count ticks: register reset, (unused), pixel DMAs in, kernels, result DMAs out
  *  220..232     ME -> SC   at entry: 0x440FF000, 0x440FF004, 0xBC100050, 0xBC100054
  *  236          ME -> SC   0x440FF000 at the end
@@ -66,7 +66,7 @@
 #define VM_ERR		192
 #define VM_MASK		196
 #define VM_T_RESET	200
-#define VM_FMT		204		/* vm[3], SC -> ME: 0 = RGBA8888, 1 = RGBA5551 */
+#define VM_FMT		204		/* vm[3], SC -> ME: 0 = RGBA8888, 1 = RGBA5551, 2 = RGB565 */
 #define VM_T_IN		208
 #define VM_T_KERN	212
 #define VM_T_OUT	216
@@ -332,7 +332,7 @@ ff004_ok:
 	and	$v0, $v0, $t1
 	or	$v0, $v0, $t0
 	lw	$t3, 12($a2)
-	lw	$t7, VM_FMT($a2)		/* t7 = 1: 5551 (16-bit in, kernel convert5551), else 8888 */
+	lw	$t7, VM_FMT($a2)		/* t7: 0 = 8888 (32-bit in), 1 = 5551, 2 = 565 (16-bit in) */
 
 run_loop:
 	sltiu	$t0, $t3, RUN_PIX + 1
@@ -356,6 +356,9 @@ pix_ctl:
 	VME_WAIT 0x200, 0x302
 	TICK_ADD VM_T_IN
 
+	ori	$t0, $zero, 2
+	beq	$t7, $t0, kern_565
+	nop
 	bnez	$t7, kern_5551
 	nop
 	bal	vme_kernel			/* the 6 passes over 1024 elements (only n of them are read out) */
@@ -364,6 +367,11 @@ pix_ctl:
 	nop
 kern_5551:
 	bal	vme_kernel5551
+	nop
+	b	kern_done
+	nop
+kern_565:
+	bal	vme_kernel565
 	nop
 kern_done:
 	TICK_ADD VM_T_KERN
@@ -389,7 +397,7 @@ kern_done:
 	b	in_done
 	nop
 in_adv:	srl	$t0, $t0, 1
-	addu	$a3, $a3, $t0			/* 5551: 2 bytes in per pixel */
+	addu	$a3, $a3, $t0			/* 5551 / 565: 2 bytes in per pixel */
 in_done:
 	sll	$t0, $t4, 1
 	addu	$v0, $v0, $t0			/* 2 bytes out per pixel */
@@ -561,6 +569,12 @@ vme_kernel:
 /* vme_kernel5551: one run of the 6-pass RGBA5551 -> YUY2 kernel (generated). Uses $t0..$t2; returns with jr $ra. */
 vme_kernel5551:
 #include "me_vme_kernel5551.inc"
+	jr	$ra
+	nop
+
+/* vme_kernel565: one run of the 6-pass RGB565 -> YUY2 kernel (generated). Uses $t0..$t2; returns with jr $ra. */
+vme_kernel565:
+#include "me_vme_kernel565.inc"
 	jr	$ra
 	nop
 

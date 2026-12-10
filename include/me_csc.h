@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /*
- * The 8888 pixel conversion of the capture runs on the Media Engine (ME), on its VME (Virtual Mobile Engine), not on
+ * The pixel conversion of the capture (RGBA8888, RGBA5551 and RGB565 -> YUY2) runs on the Media Engine (ME), on its VME (Virtual Mobile Engine), not on
  * the main CPU (SC). The scalar ME loop is gone; the VME is the only path.
  *
  * Per chunk (8 source rows of 480 pixels), two calls:
@@ -27,7 +27,7 @@
  * as command 13 of Sony's own ME call (sceMeCore, me_wrapper.prx), which the game's ME calls also use.
  *
  * There is no fallback. If the setup fails, or the ME does not answer, the call fails, every later call
- * fails with ME_CSC_ERR_NOT_READY, and the 8888 picture stops. The log says where it stopped.
+ * fails with ME_CSC_ERR_NOT_READY, and the picture stops. The log says where it stopped.
  *
  * The ME is the game's too, and the game can reload it (loading its video / audio codec modules boots another
  * ME image, which puts the original syscall table back and our slot with it). Before every trigger the code
@@ -42,18 +42,23 @@
 #define ME_CSC_ERR_NO_ANSWER	((int)0x80C50003)	/* the ME never started our job, every trigger */
 #define ME_CSC_ERR_PAUSED	((int)0x80C50004)	/* the ME changed under us (reloaded by the game?): it is left alone */
 #define ME_CSC_ERR_VME_BUSY	((int)0x80C50005)	/* Sony's own VME / DMAC work was running at entry: this chunk was skipped */
-#define ME_CSC_ERR_VME_TMO	((int)0x80C50006)	/* a wait on the VME ran out: it may still run, the 8888 picture stops */
+#define ME_CSC_ERR_VME_TMO	((int)0x80C50006)	/* a wait on the VME ran out: it may still run, the picture stops */
 
-/* bpp: 4 = RGBA8888 (kernel convert8888), 2 = RGBA5551 (kernel convert5551, 16-bit pixel DMA).
- * src: cached main-CPU address of the first row to send (VRAM, 0x84xxxxxx); step: bytes to the next row
- * (negative: flipped); nrows rows of 480 pixels. Returns 0 or < 0. */
-int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp);
+/* Source formats (fmt), each with its own VME kernel; the value goes to the ME in mailbox vm[3]. */
+#define ME_CSC_FMT_8888	0	/* RGBA8888, 32-bit pixel DMA, convert8888 */
+#define ME_CSC_FMT_5551	1	/* RGBA5551, 16-bit pixel DMA, convert5551 */
+#define ME_CSC_FMT_565	2	/* RGB565, 16-bit pixel DMA, convert565 (the branch's `convert`) */
+#define ME_CSC_FMT_N	3
+
+/* fmt: ME_CSC_FMT_*. src: cached main-CPU address of the first row to send (VRAM, 0x84xxxxxx); step: bytes to
+ * the next row (positive: YUY2 is sent top-down); nrows rows of 480 pixels. Returns 0 or < 0. */
+int me_csc_load(const void *src, int step, unsigned int nrows, int fmt);
 
 /* Best effort, no result: starts the load of the NEXT chunk into the second eDRAM half while the ME converts the
  * current one (the VME branch's overlap of DMACPlus and conversion). Call it after the display check and before
  * me_csc_convert(), with exactly the arguments the next me_csc_load() will get. If that load gets other
  * arguments (the display flipped) the preload is dropped and the load is done again. */
-void me_csc_preload(const void *src, int step, unsigned int nrows, unsigned int bpp);
+void me_csc_preload(const void *src, int step, unsigned int nrows, int fmt);
 
 /* dst: the chunk buffer (cached or uncached alias, 64-byte aligned, at least npix / 2 + 6 words);
  * npix: pixels loaded by me_csc_load(); cin: carry in; cout: carry out. Returns 0 or < 0. */

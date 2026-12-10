@@ -605,3 +605,12 @@ the rows at 2 bytes per pixel (`me_csc_load(..., bpp = 2)`), mailbox vm[3] = 1 s
 top0 by a 16-bit DMA (control 0x52, as `vmeLibMemTo16`), the source advances 2 bytes per pixel, the kernel is
 `vme_kernel5551`; mask, output and carry as for 8888. The RGB32 VFPU 5551 loop is no longer used.
 `tools/gen_me_vme_kernel.py` without arguments regenerates both `.inc` files.
+
+## 565 on the VME
+
+RGB565 is converted by the ME as well, with the VME branch's hardware-proven `convert` kernel, unchanged but for
+its name (`tools/yuy2_565.vmeg.c` -> `tools/yuy2_565.vmecalls` -> `src/me_vme_kernel565.inc`, 6 passes, wait
+codes 0x1C1..0x1C3). The format goes to the ME in vm[3]: 0 = 8888, 1 = 5551, 2 = 565 (`ME_CSC_FMT_*`,
+`me_csc_load(..., fmt)`); 5551 and 565 both come in by a 16-bit DMA. Only 4444 still gets the black hold frame.
+The me_csc log no longer says "8888" for every format: job errors name the format of the job, and the stats line
+counts chunks per format.

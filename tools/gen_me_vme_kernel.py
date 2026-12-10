@@ -11,7 +11,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 # tools/gen_me_vme_kernel.py [name.vmecalls out.inc wait_code_base]; without arguments: both kernels
 if len(sys.argv) == 1:
     for a in (("yuy2_8888.vmecalls", "me_vme_kernel.inc", "0x100"),
-              ("yuy2_5551.vmecalls", "me_vme_kernel5551.inc", "0x180")):
+              ("yuy2_5551.vmecalls", "me_vme_kernel5551.inc", "0x180"),
+              ("yuy2_565.vmecalls", "me_vme_kernel565.inc", "0x1C0")):
         os.system("%s %s %s %s %s" % (sys.executable, os.path.abspath(__file__), *a))
     sys.exit(0)
 src = os.path.join(here, sys.argv[1])

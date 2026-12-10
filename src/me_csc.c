@@ -1,5 +1,5 @@
 /*
- * me_csc.c - runs the 8888 pixel conversion of the capture on the Media Engine (see include/me_csc.h).
+ * me_csc.c - runs the 8888 / 5551 / 565 -> YUY2 pixel conversion of the capture on the Media Engine (see include/me_csc.h).
  *
  * The code is put on the ME with MIST (Media Engine Injected Syscall using Transfer) by m-c/d, MIT licensed
  * (third_party/MIST-LICENSE.md): the ME is NOT reset; one word is written into slot 13 of the ME syscall table
@@ -132,7 +132,7 @@ extern SceModule *sceKernelFindModuleByName(const char *modname);
  */
 #define SETTLE_US		2000000u
 #define MAX_REINJECT		3
-#define REINJECT_AFTER_RELOAD	1		/* 0: after a reload leave the ME alone for good (the 8888 picture stops) */
+#define REINJECT_AFTER_RELOAD	1		/* 0: after a reload leave the ME alone for good (the picture stops) */
 #define MAX_MODS		128
 /* Recovery. A failure of the ME's DMA window (the game's menu -> game transition does it) is not final: the ME
  * is left alone and looked at again, SETUP_RETRY_US apart (growing to SETUP_RETRY_MAX_US), and DMA_RETRY_US
@@ -164,7 +164,7 @@ struct csc_mbx {
 	volatile mu32 qb[8];		/* 96..127 ME -> SC: the 0xBCC00000 block: [0..2] 00/30/40 before, [3..5] after, [6] applied */
 	volatile mu32 rb[16];		/* Me2Sc DMA destination (slot read-back) */
 	volatile mu32 vm[22];		/* 192.. the VME job (see me_csc_me.S): [0] result, [2] [4] [5] [6] ticks: register reset / pixel DMA
-					 * in / kernel / result DMA out ([1] SC -> ME: parity mask address, [3] SC -> ME: 1 = 5551), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
+					 * in / kernel / result DMA out ([1] SC -> ME: parity mask address, [3] SC -> ME: format 0 = 8888, 1 = 5551, 2 = 565), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
 					 * at the end, [12..20] saved DMAC registers, [21] VME runs of the job */
 } __attribute__((aligned(64)));
 
@@ -198,7 +198,8 @@ static struct {
 	int valid;
 	const void *src;
 	int step;
-	unsigned int nrows, bpp;
+	unsigned int nrows;
+	int fmt;
 	mu32 dst, prev, l0, l1, l3, t0;
 } pre;
 static void pre_drop(void);
@@ -212,7 +213,10 @@ static unsigned int reinjects, pauses;
 static mu32 seqno;
 static int busy;			/* a job was triggered and is not known to be finished */
 static mu32 loaded_npix;
-static unsigned int loaded_bpp;		/* bytes per source pixel of the loaded chunk: 4 = 8888, 2 = 5551 */
+static int loaded_fmt;			/* ME_CSC_FMT_* of the loaded chunk */
+static unsigned int loaded_bpp;		/* bytes per source pixel of the loaded chunk: 4 = 8888, 2 = 5551 / 565 */
+static const char *const fmt_names[ME_CSC_FMT_N] = { "8888", "5551", "565" };
+#define FMT_NAME(f)		((unsigned int)(f) < ME_CSC_FMT_N ? fmt_names[f] : "?")
 static mu32 setup_retry_at, setup_retry_gap;	/* state 0: no setup attempt before this time */
 static int setup_tries;
 static mu32 dma_retry_at;			/* paused, slot unreadable: no look before this time */
@@ -225,7 +229,7 @@ static unsigned int reinject_session;		/* re-injections since the stream (re)sta
 
 /* per statistics period */
 static struct {
-	unsigned int jobs, wait_us, wait_max_us, ticks, load_us, pre_hit, pre_miss;
+	unsigned int jobs, jobs_fmt[ME_CSC_FMT_N], wait_us, wait_max_us, ticks, load_us, pre_hit, pre_miss;
 	unsigned int runs0;
 	unsigned int t_reset, t_in, t_kern, t_out, vme_runs, vme_busy;	/* ME ticks of the VME job's phases, summed */
 } st;
@@ -735,12 +739,13 @@ static void pause_enter(const struct env *e)
 	if (e->bad & ENV_MODULES)
 		mods_log_diff();
 	LOGNOW("me_csc: the ME is left alone (no trigger, no write to its SRAM) until the environment has been "
-	       "stable for %u ms; 8888 frames fail with 0x%08X meanwhile\n", SETTLE_US / 1000, ME_CSC_ERR_PAUSED);
+	       "stable for %u ms; captured frames fail with 0x%08X meanwhile\n", SETTLE_US / 1000, ME_CSC_ERR_PAUSED);
 }
 
 static int env_fail(const char *what)
 {
-	LOGNOW("me_csc: ME LOST: %s. The 8888 picture stops here (no fallback); the ME is not triggered again.\n", what);
+	LOGNOW("me_csc: ME LOST: %s. The picture stops here (no fallback; 8888, 5551 and 565 all need the ME); the ME is not "
+	       "triggered again.\n", what);
 	state = -1;
 	return ME_CSC_ERR_NOT_READY;
 }
@@ -754,7 +759,7 @@ static void env_accept(const struct env *e, const char *how)
 	memcpy(mods_base, mods_cur, sizeof(mods_base));
 	state = 1;
 	probed = 0;
-	LOGNOW("me_csc: ME stable again (%s): 8888 chunks are converted by the ME again; re-injections so far %u, "
+	LOGNOW("me_csc: ME stable again (%s): chunks are converted by the ME again; re-injections so far %u, "
 	       "pauses %u\n", how, reinjects, pauses);
 }
 
@@ -894,7 +899,7 @@ static int setup_fail(const char *what)
 	if (setup_retry_gap > SETUP_RETRY_MAX_US)
 		setup_retry_gap = SETUP_RETRY_MAX_US;
 	setup_retry_at = t + setup_retry_gap;
-	LOGNOW("me_csc: setup FAILED (attempt %d): %s. The 8888 picture is off; trying again in %u ms.\n", setup_tries,
+	LOGNOW("me_csc: setup FAILED (attempt %d): %s. The picture is off; trying again in %u ms.\n", setup_tries,
 	       what, setup_retry_gap / 1000);
 	state = 0;
 	return ME_CSC_ERR_NOT_READY;
@@ -1096,7 +1101,7 @@ static int me_save_area(mu32 *addr, mu32 *size)
 	mu32 raw, sz, phys;
 
 	LOGNOW("me_csc: ME save area exports (sysmem %s): FDC97D28 %08X D3CA555C %08X\n", m ? "found" : "NOT found",
-	       (u32)fa, (u32)fs);
+	       (unsigned int)(uintptr_t)fa, (unsigned int)(uintptr_t)fs);
 	if (fa == NULL || fs == NULL)
 		return -1;
 	raw = (mu32)fa();
@@ -1386,12 +1391,13 @@ static int setup(void)
 	if (setup_tries)
 		LOGNOW("me_csc: setup succeeded after %d failed attempt(s)\n", setup_tries);
 	setup_tries = 0;
-	LOGNOW("me_csc: setup done: 8888 chunks are converted by the ME from now on\n");
+	LOGNOW("me_csc: setup done: 8888 / 5551 / 565 chunks are converted by the ME from now on\n");
 	return 0;
 }
 
-int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
+int me_csc_load(const void *src, int step, unsigned int nrows, int fmt)
 {
+	const unsigned int bpp = fmt == ME_CSC_FMT_8888 ? 4u : 2u;
 	mu32 t0;
 
 	if (restart_req)
@@ -1411,7 +1417,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
 	}
 	if (state != 1 || busy)
 		return ME_CSC_ERR_NOT_READY;
-	if (nrows == 0 || nrows > MAX_ROWS || (bpp != 4 && bpp != 2))
+	if (nrows == 0 || nrows > MAX_ROWS || (unsigned int)fmt >= ME_CSC_FMT_N)
 		return ME_CSC_ERR_NOT_READY;
 	if (!ed_stage) {
 		/* The first chunk (and the first after a reload): the block comes from the ME's heap. It is a call to the ME
@@ -1426,7 +1432,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
 		}
 		if (ed_alloc() < 0) {
 			state = -1;
-			LOGNOW("me_csc: ME LOST: no memory from the ME's heap. The 8888 picture stops here (no fallback).\n");
+			LOGNOW("me_csc: ME LOST: no memory from the ME's heap (%s). The picture stops here (no fallback).\n", FMT_NAME(fmt));
 			return ME_CSC_ERR_NOT_READY;
 		}
 	}
@@ -1435,7 +1441,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
 	{
 		int r;
 
-		if (pre.valid && pre.src == src && pre.step == step && pre.nrows == nrows && pre.bpp == bpp) {
+		if (pre.valid && pre.src == src && pre.step == step && pre.nrows == nrows && pre.fmt == fmt) {
 			/* started during the previous chunk's ME call: usually finished by now */
 			pre.valid = 0;
 			r = dma_finish("rows to eDRAM", DMAP_SC2ME, pre.prev, pre.l0, pre.l1, pre.l3, 1, pre.t0);
@@ -1468,6 +1474,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
 	}
 	loaded_npix = nrows * ROW_PIXELS;
 	loaded_bpp = bpp;
+	loaded_fmt = fmt;
 	st.load_us += now_us() - t0;
 	return 0;
 }
@@ -1476,12 +1483,13 @@ int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
  * while the ME converts this one. Call it between the display check and me_csc_convert() with exactly the
  * arguments the next me_csc_load() will get; a load with other arguments (the display flipped) drops it and
  * loads again. Does nothing unless the ME path is up and idle. */
-void me_csc_preload(const void *src, int step, unsigned int nrows, unsigned int bpp)
+void me_csc_preload(const void *src, int step, unsigned int nrows, int fmt)
 {
+	const unsigned int bpp = fmt == ME_CSC_FMT_8888 ? 4u : 2u;
 	mu32 w[4], prev, dst;
 
 	if (state != 1 || busy || !ed_stage || !ed_cur || restart_req || pre.valid || nrows == 0 || nrows > MAX_ROWS ||
-	    (bpp != 4 && bpp != 2))
+	    (unsigned int)fmt >= ME_CSC_FMT_N)
 		return;
 	dst = ED_OTHER(ed_cur);
 	edram_list(src, step, nrows, bpp, dst, w);
@@ -1490,7 +1498,7 @@ void me_csc_preload(const void *src, int step, unsigned int nrows, unsigned int 
 	pre.src = src;
 	pre.step = step;
 	pre.nrows = nrows;
-	pre.bpp = bpp;
+	pre.fmt = fmt;
 	pre.dst = dst;
 	pre.prev = prev;
 	pre.l0 = w[0];
@@ -1525,7 +1533,7 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 	m->dst = UNCACHED(dst);
 	m->npix = npix;
 	m->vm[1] = 0xA0000000u | mask_phys;
-	m->vm[3] = loaded_bpp == 2;		/* 1: RGBA5551, kernel convert5551 */
+	m->vm[3] = (mu32)loaded_fmt;		/* 0 = 8888, 1 = 5551, 2 = 565: which kernel the ME runs */
 	SYNC();
 	m->seq = seq;
 	SYNC();
@@ -1558,8 +1566,8 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 	if (m->done != seq) {
 		/* The call came back without our job being done. busy stays set: shutdown leaves everything. */
 		state = -1;
-		LOGNOW("me_csc: NOT DONE: sceMeCore returned 0x%08X after %u us, job %u entered=%u done=%u. The 8888 "
-		       "picture stops here (no fallback).\n", ret, t, seq, m->entered, m->done);
+		LOGNOW("me_csc: NOT DONE: sceMeCore returned 0x%08X after %u us, job %u (%s) entered=%u done=%u. The "
+		       "picture stops here (no fallback).\n", ret, t, seq, FMT_NAME(loaded_fmt), m->entered, m->done);
 		log_me_state("NOT DONE");
 		return m->entered == seq ? ME_CSC_ERR_ME_DIED : ME_CSC_ERR_NO_ANSWER;
 	}
@@ -1580,8 +1588,8 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 		if (vr != 0) {
 			/* a bounded wait on the VME ran out: it may still be running, so nothing more is sent to it */
 			state = -1;
-			LOGNOW("me_csc: VME TIMEOUT code %03X, job %u (DMAC at entry %08X, at end %08X). The 8888 picture stops "
-			       "here (no fallback).\n", vr, seq, m->vm[7], m->vm[11]);
+			LOGNOW("me_csc: VME TIMEOUT code %03X, job %u (%s; DMAC at entry %08X, at end %08X). The picture stops "
+			       "here (no fallback).\n", vr, seq, FMT_NAME(loaded_fmt), m->vm[7], m->vm[11]);
 			log_me_state("VME TIMEOUT");
 			return ME_CSC_ERR_VME_TMO;
 		}
@@ -1598,6 +1606,7 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 	cout[2] = out[npix / 2 + 2];
 
 	st.jobs++;
+	st.jobs_fmt[loaded_fmt]++;
 	st.t_reset += m->vm[2];
 	st.t_in += m->vm[4];
 	st.t_kern += m->vm[5];
@@ -1683,8 +1692,9 @@ void me_csc_log_stats(void)
 	if (state == 1 && st.jobs) {
 		unsigned int runs = MBX->runs;
 
-		LOG("  me_csc: %u chunks by the ME (cpuid %08X); call %u us (max %u), copy wait %u us, preload hit %u miss %u\n", st.jobs,
-		    MBX->cpuid, st.wait_us / st.jobs, st.wait_max_us, st.load_us / st.jobs, st.pre_hit, st.pre_miss);
+		LOG("  me_csc: %u chunks by the ME (8888 %u, 5551 %u, 565 %u; cpuid %08X); call %u us (max %u), copy wait %u us, "
+		    "preload hit %u miss %u\n", st.jobs, st.jobs_fmt[ME_CSC_FMT_8888], st.jobs_fmt[ME_CSC_FMT_5551],
+		    st.jobs_fmt[ME_CSC_FMT_565], MBX->cpuid, st.wait_us / st.jobs, st.wait_max_us, st.load_us / st.jobs, st.pre_hit, st.pre_miss);
 		LOG("  me_csc: ME job %u ticks, entries %u, pauses %u, re-injections %u\n", st.ticks / st.jobs,
 		    runs - st.runs0, pauses, reinjects);
 		LOG("  me_csc: VME per chunk, ME ticks: register reset %u, pixel DMA in %u, kernel %u, result DMA out %u; %u runs, "
