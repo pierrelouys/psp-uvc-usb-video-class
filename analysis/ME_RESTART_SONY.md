@@ -1,9 +1,15 @@
 # How Sony restarts the ME (suspend / resume), from me_wrapper.prx and the ME image
 
-Sources: analysis/decompiled/me_wrapper.c (sub_01934, sub_01AF0, sub_01BA0, sub_01C30, sub_02164),
-analysis/decompiled/LOWIO.c (sysreg helpers), analysis/meimg/meimg_full_disasm.txt (ME_ENTRY, RESTART_PATH,
-ME_SUSPEND, ME_MAIN_LOOP, dcache routines). me_wrapper's sysevent handler is sub_02164:
-0x4005 -> sub_01934 (suspend), 0x10005 -> sub_01AF0 (resume), 0x1000F -> sub_01BA0 (resume, second phase).
+Status: background. The plugin once restarted the ME this way to reopen the DMA window, and it worked, but
+restarting an ME under a running game froze games that otherwise boot, so it was removed once Sony's command 0x6A
+made it unnecessary (see ../ME_CSC.md). Kept because the sequence is hard to find elsewhere and is the correct
+way to stop and restart the ME without losing its state.
+
+Sources, all read from the PSP-1000's firmware (6.61): me_wrapper.prx (functions sub_01934, sub_01AF0, sub_01BA0,
+sub_01C30, sub_02164 in a pspdecompiler listing), LOWIO.PRX (the sysreg helpers) and the ME image (meimg.img:
+ME_ENTRY, RESTART_PATH, ME_SUSPEND, ME_MAIN_LOOP, the dcache routines). Those listings are Sony-derived and are
+not in the repository; dump `flash0:/kd/` from your own PSP to reproduce. me_wrapper's sysevent handler is
+sub_02164: 0x4005 -> sub_01934 (suspend), 0x10005 -> sub_01AF0 (resume), 0x1000F -> sub_01BA0 (resume, second phase).
 
 ## Suspend (sub_01934)
 
@@ -32,59 +38,10 @@ ME_SUSPEND, ME_MAIN_LOOP, dcache routines). me_wrapper's sysevent handler is sub
 
 ## The stub template (first 0xD4 bytes of me_wrapper's text segment, file offset 0xA0, before relocation)
 
-    BFC00040: 3C02BC10
-    BFC00044: 8C420000
-    BFC00048: 10400005
-    BFC0004C: 00000000
-    BFC00050: 40424800
-    BFC00054: 00400008
-    BFC00058: 00000000
-    BFC0005C: 00000000
-    BFC00060: 24090000
-    BFC00064: 3C040000
-    BFC00068: 34840000
-    BFC0006C: 3C07BC10
-    BFC00070: ACE90040
-    BFC00074: 24090007
-    BFC00078: ACE90050
-    BFC0007C: 2409FFFF
-    BFC00080: ACE90004
-    BFC00084: 0000000F
-    BFC00088: 401A8000
-    BFC0008C: 4080E000
-    BFC00090: 4080E800
-    BFC00094: 7F481240
-    BFC00098: 24190800
-    BFC0009C: 0119D804
-    BFC000A0: 237BFFC0
-    BFC000A4: 1760FFFE
-    BFC000A8: BF610000
-    BFC000AC: 7F481180
-    BFC000B0: 0119D804
-    BFC000B4: 237BFFC0
-    BFC000B8: 1760FFFE
-    BFC000BC: BF710000
-    BFC000C0: 40806800
-    BFC000C4: 3C1A2000
-    BFC000C8: 409A6000
-    BFC000CC: 3C1ABCC0
-    BFC000D0: 24090001
-    BFC000D4: AF490010
-    BFC000D8: 8F480010
-    BFC000DC: 31080001
-    BFC000E0: 1109FFFD
-    BFC000E4: 00000000
-    BFC000E8: 24090001
-    BFC000EC: AF490070
-    BFC000F0: 24090008
-    BFC000F4: AF490030
-    BFC000F8: 24090002
-    BFC000FC: AF490040
-    BFC00100: 3C1F0000
-    BFC00104: 27FF1FA8
-    BFC00108: 3C1D8840
-    BFC0010C: 03E00008
-    BFC00110: 0000000F
+A short MIPS stub, copied to SRAM 0xBFC00040 on resume and patched with the three words listed above. Among
+other things it writes BC100050 = 7, loads ra with me_wrapper's own ME loader (the lui/addiu pair at
+0xBFC00100/04, patched at load time), sets sp to 0x88400000 and returns into that loader. The listing itself is not
+reproduced here.
 
 It writes BC100050 = 7 itself (0xBFC00074/78), which is why the ME-local clock enable reads 07 after any ME
 (re)start until something sets more bits. The words at 0xBFC00100/104 (lui/addiu ra) are relocated at load time.

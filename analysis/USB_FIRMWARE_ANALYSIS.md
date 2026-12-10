@@ -1,10 +1,16 @@
 # sceUSB_Driver (USB.PRX, 6.61) – isochronous IN, read from the firmware
 
-Method: pspdecompiler built and run on USB.PRX; its C output drops shifts, so every
-address below was re-checked with a disassembler built on the same Allegrex decoder
-(dis_tool.c). Addresses are offsets from the module's text base (what
-`m->text_addr + off` uses in audio.c). Nothing was compiled for the PSP or run on
-hardware; the plugin sources are untouched.
+Method: pspdecompiler run on USB.PRX; its C output drops shifts, so every address below
+was re-checked with a disassembler built on the same Allegrex decoder (`dis_tool.c`,
+which needs `allegrex.h` from pspdecompiler). Addresses are offsets from the module's
+text base (what `m->text_addr + off` uses in audio.c). The decompiled and disassembled
+copies of Sony's module are not in the repository; dump `flash0:/kd/` from your own PSP
+to reproduce this.
+
+Status: section 6 is implemented in `src/audio.c` and runs on a PSP-1000 (about 150,000
+audio packets in one debug log, 0 errors). Not resolved: audio that stays silent after
+the host's audio source is toggled off and on (the poll-phase measurement fails after
+a restart), and section 2d is still unproven by a log.
 
 The controller is an AMD5536-style UDC at 0xBD800000 (ep regs +0x20 each: 0 ctl, 4 status,
 8 bufsize, 0xC maxpkt, 0x14 desc ptr; 0x400 devcfg, 0x404 devctl, 0x408 devsts, 0x40C
@@ -106,9 +112,9 @@ frame counter. Use it as the clock:
 ## 5. Limits
 Decompiled code was checked by reading disassembly of 0x27F4, 0x40B8, 0x65F8, 0x5394 and
 0x6CF0 only; other paths (reset, suspend, stall, OUT) were not audited. The hook ABI details
-(register use at 0x712C) need checking against the disassembly in dis_6CF0.txt before writing it.
+(register use at 0x712C) need checking against the disassembly of the SOF ISR (+0x6CF0) before writing it.
 
-## 6. Implemented (UVC_AUDIO_GATE=1, default) - not compiled, not run on hardware
+## 6. Implemented (UVC_AUDIO_GATE=1, default)
 
 (The first version of this section left SOF open for every microframe while a request
 waited, about 7000 interrupts per second. That was rejected as too expensive and replaced
