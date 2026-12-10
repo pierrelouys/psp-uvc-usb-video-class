@@ -164,7 +164,7 @@ struct csc_mbx {
 	volatile mu32 qb[8];		/* 96..127 ME -> SC: the 0xBCC00000 block: [0..2] 00/30/40 before, [3..5] after, [6] applied */
 	volatile mu32 rb[16];		/* Me2Sc DMA destination (slot read-back) */
 	volatile mu32 vm[22];		/* 192.. the VME job (see me_csc_me.S): [0] result, [2] [4] [5] [6] ticks: register reset / pixel DMA
-					 * in / kernel / result DMA out ([1] and [3] unused), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
+					 * in / kernel / result DMA out ([1] SC -> ME: parity mask address, [3] SC -> ME: 1 = 5551), [7..10] 0x440FF000/04 and 0xBC100050/54 at entry, [11] 0x440FF000
 					 * at the end, [12..20] saved DMAC registers, [21] VME runs of the job */
 } __attribute__((aligned(64)));
 
@@ -198,7 +198,7 @@ static struct {
 	int valid;
 	const void *src;
 	int step;
-	unsigned int nrows;
+	unsigned int nrows, bpp;
 	mu32 dst, prev, l0, l1, l3, t0;
 } pre;
 static void pre_drop(void);
@@ -212,6 +212,7 @@ static unsigned int reinjects, pauses;
 static mu32 seqno;
 static int busy;			/* a job was triggered and is not known to be finished */
 static mu32 loaded_npix;
+static unsigned int loaded_bpp;		/* bytes per source pixel of the loaded chunk: 4 = 8888, 2 = 5551 */
 static mu32 setup_retry_at, setup_retry_gap;	/* state 0: no setup attempt before this time */
 static int setup_tries;
 static mu32 dma_retry_at;			/* paused, slot unreadable: no look before this time */
@@ -438,10 +439,10 @@ static int me_write_word(const char *what, mu32 me_addr, mu32 value)
  * nrows * 32 bytes of the staging block, which this path does not otherwise use. Returns when the copy is
  * complete (that is the snapshot the display check judges), or < 0. */
 /* Writes the list of one chunk's row transfers (src rows -> the block at dst) into the staging block. */
-static void edram_list(const void *src, int step, unsigned int nrows, mu32 dst, mu32 *w)
+static void edram_list(const void *src, int step, unsigned int nrows, unsigned int bpp, mu32 dst, mu32 *w)
 {
 	volatile mu32 *l = STAGING;
-	const mu32 rb = ROW_PIXELS * 4u, s0 = PHYS(src), astep = (mu32)(step < 0 ? -step : step);
+	const mu32 rb = ROW_PIXELS * bpp, s0 = PHYS(src), astep = (mu32)(step < 0 ? -step : step);
 	mu32 a = s0 | astep | rb | dst, wb, n, r;
 
 	wb = !(a & 15u) ? 4u : !(a & 7u) ? 3u : 2u;	/* VRAM rows are at least word aligned */
@@ -462,11 +463,11 @@ static void edram_list(const void *src, int step, unsigned int nrows, mu32 dst, 
 	w[3] = l[3];
 }
 
-static int edram_load(const void *src, int step, unsigned int nrows, mu32 dst)
+static int edram_load(const void *src, int step, unsigned int nrows, unsigned int bpp, mu32 dst)
 {
 	mu32 w[4];
 
-	edram_list(src, step, nrows, dst, w);
+	edram_list(src, step, nrows, bpp, dst, w);
 	return dma_run_ex("rows to eDRAM", DMAP_SC2ME, w[0], w[1], w[2], w[3], 1);
 }
 
@@ -1389,7 +1390,7 @@ static int setup(void)
 	return 0;
 }
 
-int me_csc_load(const void *src, int step, unsigned int nrows)
+int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp)
 {
 	mu32 t0;
 
@@ -1410,7 +1411,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows)
 	}
 	if (state != 1 || busy)
 		return ME_CSC_ERR_NOT_READY;
-	if (nrows == 0 || nrows > MAX_ROWS)
+	if (nrows == 0 || nrows > MAX_ROWS || (bpp != 4 && bpp != 2))
 		return ME_CSC_ERR_NOT_READY;
 	if (!ed_stage) {
 		/* The first chunk (and the first after a reload): the block comes from the ME's heap. It is a call to the ME
@@ -1434,7 +1435,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows)
 	{
 		int r;
 
-		if (pre.valid && pre.src == src && pre.step == step && pre.nrows == nrows) {
+		if (pre.valid && pre.src == src && pre.step == step && pre.nrows == nrows && pre.bpp == bpp) {
 			/* started during the previous chunk's ME call: usually finished by now */
 			pre.valid = 0;
 			r = dma_finish("rows to eDRAM", DMAP_SC2ME, pre.prev, pre.l0, pre.l1, pre.l3, 1, pre.t0);
@@ -1448,7 +1449,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows)
 			/* no job while the staging buffer is being filled: a late trigger then does nothing */
 			MBX->seq = 0;
 			SYNC();
-			r = edram_load(src, step, nrows, ed_stage);
+			r = edram_load(src, step, nrows, bpp, ed_stage);
 			if (r == 0)
 				ed_cur = ed_stage;
 		}
@@ -1466,6 +1467,7 @@ int me_csc_load(const void *src, int step, unsigned int nrows)
 		}
 	}
 	loaded_npix = nrows * ROW_PIXELS;
+	loaded_bpp = bpp;
 	st.load_us += now_us() - t0;
 	return 0;
 }
@@ -1474,19 +1476,21 @@ int me_csc_load(const void *src, int step, unsigned int nrows)
  * while the ME converts this one. Call it between the display check and me_csc_convert() with exactly the
  * arguments the next me_csc_load() will get; a load with other arguments (the display flipped) drops it and
  * loads again. Does nothing unless the ME path is up and idle. */
-void me_csc_preload(const void *src, int step, unsigned int nrows)
+void me_csc_preload(const void *src, int step, unsigned int nrows, unsigned int bpp)
 {
 	mu32 w[4], prev, dst;
 
-	if (state != 1 || busy || !ed_stage || !ed_cur || restart_req || pre.valid || nrows == 0 || nrows > MAX_ROWS)
+	if (state != 1 || busy || !ed_stage || !ed_cur || restart_req || pre.valid || nrows == 0 || nrows > MAX_ROWS ||
+	    (bpp != 4 && bpp != 2))
 		return;
 	dst = ED_OTHER(ed_cur);
-	edram_list(src, step, nrows, dst, w);
+	edram_list(src, step, nrows, bpp, dst, w);
 	if (dma_start_ex(DMAP_SC2ME, w[0], w[1], w[2], w[3], &prev) < 0)
 		return;
 	pre.src = src;
 	pre.step = step;
 	pre.nrows = nrows;
+	pre.bpp = bpp;
 	pre.dst = dst;
 	pre.prev = prev;
 	pre.l0 = w[0];
@@ -1521,6 +1525,7 @@ int me_csc_convert(void *dst, unsigned int npix, const uint32_t cin[3], uint32_t
 	m->dst = UNCACHED(dst);
 	m->npix = npix;
 	m->vm[1] = 0xA0000000u | mask_phys;
+	m->vm[3] = loaded_bpp == 2;		/* 1: RGBA5551, kernel convert5551 */
 	SYNC();
 	m->seq = seq;
 	SYNC();

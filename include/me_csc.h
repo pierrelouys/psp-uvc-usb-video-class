@@ -44,15 +44,16 @@
 #define ME_CSC_ERR_VME_BUSY	((int)0x80C50005)	/* Sony's own VME / DMAC work was running at entry: this chunk was skipped */
 #define ME_CSC_ERR_VME_TMO	((int)0x80C50006)	/* a wait on the VME ran out: it may still run, the 8888 picture stops */
 
-/* src: cached main-CPU address of the first row to send (VRAM, 0x84xxxxxx); step: bytes to the next row
+/* bpp: 4 = RGBA8888 (kernel convert8888), 2 = RGBA5551 (kernel convert5551, 16-bit pixel DMA).
+ * src: cached main-CPU address of the first row to send (VRAM, 0x84xxxxxx); step: bytes to the next row
  * (negative: flipped); nrows rows of 480 pixels. Returns 0 or < 0. */
-int me_csc_load(const void *src, int step, unsigned int nrows);
+int me_csc_load(const void *src, int step, unsigned int nrows, unsigned int bpp);
 
 /* Best effort, no result: starts the load of the NEXT chunk into the second eDRAM half while the ME converts the
  * current one (the VME branch's overlap of DMACPlus and conversion). Call it after the display check and before
  * me_csc_convert(), with exactly the arguments the next me_csc_load() will get. If that load gets other
  * arguments (the display flipped) the preload is dropped and the load is done again. */
-void me_csc_preload(const void *src, int step, unsigned int nrows);
+void me_csc_preload(const void *src, int step, unsigned int nrows, unsigned int bpp);
 
 /* dst: the chunk buffer (cached or uncached alias, 64-byte aligned, at least npix / 2 + 6 words);
  * npix: pixels loaded by me_csc_load(); cin: carry in; cout: carry out. Returns 0 or < 0. */

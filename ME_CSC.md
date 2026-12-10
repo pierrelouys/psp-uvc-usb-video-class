@@ -596,3 +596,12 @@ is DMA'd into top1 (16-bit, control 0x52), then per run of up to 1024 pixels: pi
 kernel, result base0 + 0x400 -> chunk buffer byte 12 + 2 i (16-bit, control 0x5A). The carry is still 12 bytes
 (3 words), now 6 pixels; the SC reads it at word npix / 2. YUY2 is top-down, so rows go in framebuffer order.
 Only RGBA8888 is capturable; 565 / 5551 / 4444 get the YUY2 black hold frame (their RGB32 loops are unused).
+
+## 5551 on the VME
+
+RGBA5551 is converted by the ME too, with the VME branch's hardware-proven `convert5551` kernel, unchanged
+(`tools/yuy2_5551.vmeg.c` -> `tools/yuy2_5551.vmecalls` -> `src/me_vme_kernel5551.inc`, 6 passes). The SC copies
+the rows at 2 bytes per pixel (`me_csc_load(..., bpp = 2)`), mailbox vm[3] = 1 selects it: the pixels come into
+top0 by a 16-bit DMA (control 0x52, as `vmeLibMemTo16`), the source advances 2 bytes per pixel, the kernel is
+`vme_kernel5551`; mask, output and carry as for 8888. The RGB32 VFPU 5551 loop is no longer used.
+`tools/gen_me_vme_kernel.py` without arguments regenerates both `.inc` files.

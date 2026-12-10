@@ -99,9 +99,9 @@ static SceUID uvc_frame_req_evflag = -1;
  * chunk buffers (ring_mem), each of which is queued as soon as it is converted and is reused once the bus driver
  * has given its request back. The pixel stream starts 12 bytes into the payload, so request r is the 15 KB chunk
  * r of the stream: its buffer holds output lines 240 r .. 240 (r + 1) - 1 (the last one also the 3 words behind them).
- * YUY2 is top-down: the rows are sent in framebuffer order (the RGB32 stream was sent flipped). Only the RGBA8888
- * display is captured (the ME converts it to YUY2); 565 / 5551 / 4444 are not capturable in this build and get
- * the black hold frame (their RGB32 loops are left as they were, unused).
+ * YUY2 is top-down: the rows are sent in framebuffer order (the RGB32 stream was sent flipped). RGBA8888 and
+ * RGBA5551 are captured (the ME's VME converts them to YUY2: convert8888 / convert5551); 565 / 4444 are not
+ * capturable in this build and get the black hold frame (their RGB32 loops are left as they were, unused).
  */
 #define UVC_FRAME_W		480
 #define UVC_FRAME_H		272
@@ -953,8 +953,8 @@ static int fb_capturable(const void *fb, int fmt, int stride)
 	u32 phys = (u32)(uintptr_t)fb & 0x1fffffffu;
 	int bpp = fb_bpp(fmt);
 
-	/* YUY2 stream: only RGBA8888 is converted (by the ME); the other modes get the black hold frame */
-	return fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888 && bpp && phys >= VRAM_BASE && !(phys & 63u) && stride >= UVC_FRAME_W && stride <= 1024 &&
+	/* YUY2 stream: RGBA8888 and RGBA5551 are converted (by the ME's VME); 565 / 4444 get the black hold frame */
+	return (fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888 || fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551) && bpp && phys >= VRAM_BASE && !(phys & 63u) && stride >= UVC_FRAME_W && stride <= 1024 &&
 	       !(stride & 15) && phys + (u32)UVC_FRAME_H * (u32)stride * (u32)bpp <= VRAM_END;
 }
 
@@ -1314,9 +1314,9 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 	int bpp = fb_bpp(fmt);
 	int is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
 	/* 8888: the SC copies the rows into the ME's staging buffer, the ME converts them (src/me_csc.c) */
-	int use_me = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888;
-	/* 5551: the assembly loop, VFPU write buffer to the uncached ring */
-	int use_asm = is5551;
+	int use_me = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888 || is5551;
+	/* 5551 is converted by the ME's VME too (convert5551); the RGB32 VFPU loop is unused */
+	int use_asm = 0;
 	const unsigned int per_row = UVC_FRAME_W / 16;
 	const unsigned int chunk_lines = UVC_CHUNK_ROWS * per_row;
 	int row_bytes = stride * bpp;
@@ -1348,7 +1348,8 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 			/* SC: the raw rows into the staging buffer. The ME converts them below, once the
 			 * display check has accepted this snapshot. */
 			/* YUY2 is top-down: rows in framebuffer order */
-			ret = me_csc_load(src + (size_t)row0 * (unsigned int)row_bytes, row_bytes, UVC_CHUNK_ROWS);
+			ret = me_csc_load(src + (size_t)row0 * (unsigned int)row_bytes, row_bytes, UVC_CHUNK_ROWS,
+					  (unsigned int)bpp);
 			if (ret < 0)
 				return ret;
 		} else if (use_asm) {
@@ -1414,8 +1415,8 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 					stride = fs;
 					bpp = fb_bpp(fmt);
 					is5551 = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA5551;
-					use_me = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888;
-					use_asm = is5551;
+					use_me = fmt == SCE_DMACPLUS_LCDC_FORMAT_RGBA8888 || is5551;
+					use_asm = 0;
 					row_bytes = stride * bpp;
 				}
 				phys = now;
@@ -1438,7 +1439,7 @@ static int capture_frame(int fid, const void *fbaddr, int fmt, int stride, unsig
 		if (use_me && chunk + 1 < UVC_FRAME_CHUNKS)
 			/* the next chunk's rows are copied into the other eDRAM half while the ME converts this one */
 			me_csc_preload(src + (size_t)(row0 + UVC_CHUNK_ROWS) * (unsigned int)row_bytes, row_bytes,
-				       UVC_CHUNK_ROWS);
+				       UVC_CHUNK_ROWS, (unsigned int)bpp);
 		if (use_me) {
 			/* ME: converts the snapshot to YUY2 into this chunk's buffer (carry in at bytes 0..11, pixels
 			 * from byte 12, its last 6 pixels behind the chunk = carry out, and for the last chunk the tail) */
