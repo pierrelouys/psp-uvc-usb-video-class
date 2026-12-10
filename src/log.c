@@ -340,7 +340,18 @@ void log_trace(const char *fmt, ...)
 		n = sizeof(line) - 1;
 		line[n - 1] = '\n';
 	}
-	log_file_append(line, n);
+	/* Same lock as the writer thread: two opens of the log in append mode at once make one of them fail,
+	 * and a failed append used to drop the line silently. Bounded wait; if the lock cannot be taken the
+	 * line is still written, and one retry covers a collision with a writer that is not using the lock. */
+	{
+		SceUInt timeout = LOG_DRAIN_WAIT_US;
+		int locked = drain_sema >= 0 && sceKernelWaitSema(drain_sema, 1, &timeout) >= 0;
+
+		if (log_file_append(line, n) < 0)
+			log_file_append(line, n);
+		if (locked)
+			sceKernelSignalSema(drain_sema, 1);
+	}
 }
 
 /* Write everything queued so far to the file, now, on the calling thread. */

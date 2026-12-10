@@ -1,0 +1,86 @@
+diff --git a/PrxDecrypter.cpp b/PrxDecrypter.cpp
+index d7f001e..06f96f5 100644
+--- a/PrxDecrypter.cpp
++++ b/PrxDecrypter.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include <algorithm>
+ #include <array>
+ #include <string.h>
+@@ -792,7 +793,7 @@ static int pspDecryptType0(const u8 *inbuf, u8 *outbuf, u32 size)
+ 	u8 sha1[0x14];
+ 	SHAFinal(sha1, &ctx);
+ 
+-	if (memcmp(sha1, type0.sha1, sizeof(sha1)) != 0)
++	if (memcmp(sha1, type0.sha1, sizeof(sha1)) != 0 && !(getenv("NOSHA") && getenv("NOSHA")[0]=='0'))
+ 	{
+ 		return -3;
+ 	}
+@@ -847,7 +848,7 @@ static int pspDecryptType1(const u8 *inbuf, u8 *outbuf, u32 size)
+ 	u8 sha1[0x14];
+ 	SHAFinal(sha1, &ctx);
+ 
+-	if (memcmp(sha1, type1.sha1, sizeof(sha1)) != 0)
++	if (memcmp(sha1, type1.sha1, sizeof(sha1)) != 0 && !(getenv("NOSHA") && getenv("NOSHA")[0]=='1'))
+ 	{
+ 		return -3;
+ 	}
+@@ -914,7 +915,7 @@ static int pspDecryptType2(const u8 *inbuf, u8 *outbuf, u32 size)
+ 	u8 sha1[0x14];
+ 	SHAFinal(sha1, &ctx);
+ 
+-	if (memcmp(sha1, type2.sha1, sizeof(sha1)) != 0)
++	if (memcmp(sha1, type2.sha1, sizeof(sha1)) != 0 && !getenv("NOSHA"))
+ 	{
+ 		return -3;
+ 	}
+@@ -1082,7 +1083,7 @@ int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, bool ve
+ 	// this would be significantly better if we had a log of the tags
+ 	// and their appropriate prx types
+ 	// since we don't know the PRX type we attempt a decrypt using all
+-	auto res = pspDecryptType0(inbuf, outbuf, size);
++	auto res = pspDecryptType0(inbuf, outbuf, size); if (getenv("NOSHA")) fprintf(stderr,"t0=%d\n",res);
+ 	if (res >= 0) {
+ 		if (verbose) {
+ 			printf("Decryption successful for tag %08X with type 0\n", tag);
+@@ -1090,7 +1091,7 @@ int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, bool ve
+ 		return res;
+ 	}
+ 	
+-	res = pspDecryptType1(inbuf, outbuf, size);
++	res = pspDecryptType1(inbuf, outbuf, size); if (getenv("NOSHA")) fprintf(stderr,"t1=%d\n",res);
+ 	if (res >= 0) {
+ 		if (verbose) {
+ 			printf("Decryption successful for tag %08X with type 1\n", tag);
+@@ -1098,7 +1099,7 @@ int pspDecryptPRX(const u8 *inbuf, u8 *outbuf, u32 size, const u8 *seed, bool ve
+ 		return res;
+ 	}
+ 	
+-	res = pspDecryptType2(inbuf, outbuf, size);
++	res = pspDecryptType2(inbuf, outbuf, size); if (getenv("NOSHA")) fprintf(stderr,"t2=%d\n",res);
+ 	if (res >= 0) {
+ 		if (verbose) {
+ 			printf("Decryption successful for tag %08X with type 2\n", tag);
+diff --git a/kl4e.h b/kl4e.h
+index 4a529c2..a6a0d04 100644
+--- a/kl4e.h
++++ b/kl4e.h
+@@ -1,3 +1,5 @@
++#include <stdint.h>
++typedef uint8_t u8;
+ #pragma once
+ 
+ int decompress_kle(u8 *outBuf, int outSize, u8 *inBuf, void **end, int isKl4e);
+diff --git a/libkirk/kirk_engine.c b/libkirk/kirk_engine.c
+index 8991134..c497ff4 100644
+--- a/libkirk/kirk_engine.c
++++ b/libkirk/kirk_engine.c
+@@ -303,7 +303,7 @@ int kirk_CMD1(u8* outbuff, u8* inbuff, int size)
+     }
+   } else  {
+     int ret = kirk_CMD10(inbuff, size);
+-    if(ret != KIRK_OPERATION_SUCCESS) return ret;
++    if(ret != KIRK_OPERATION_SUCCESS && !getenv("NOCMAC")) return ret;
+   }
+   
+   AES_set_key(&k1, keys.AES, 128);

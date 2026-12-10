@@ -109,53 +109,7 @@ static int src_rate = AUDIO_RATE;
 
 #if UVC_DEBUG
 static struct audio_stats stats;
-#endif
-
-/* Start-up self-test: a short beep at the head of every stream the host opens,
- * so "the host receives samples" can be told apart from "the game was silent".
- * Build with UVC_AUDIO_BEEP=0 to remove it. */
-#ifndef UVC_AUDIO_BEEP
-#define UVC_AUDIO_BEEP		1
-#endif
-#define BEEP_FRAMES		(AUDIO_RATE / 2)
-#define BEEP_HZ			440
-#define BEEP_LEVEL		8000
-static int beep_left;
-static int beep_phase;
-#if UVC_DEBUG
 static unsigned int peak_in_acc, peak_out_acc;
-
-static struct audio_event events[AUDIO_EVENTS_MAX];
-static volatile int event_count;
-#endif
-
-enum {
-	H_ChReserve, H_SetChannelDataLen, H_ChangeChannelConfig, H_Output, H_OutputBlocking,
-	H_OutputPanned, H_OutputPannedBlocking, H_SRCChReserve, H_SRCOutputBlocking,
-	H_Output2Reserve, H_Output2OutputBlocking, H_Output2ChangeLength, H_COUNT
-};
-
-#if UVC_DEBUG
-/* Count every wrapper entry, and remember the first few with their arguments. */
-static void rec(int hook, int a0, int a1, int a2, int ret)
-{
-	int n;
-
-	STAT_INC(wrapper_calls[hook]);
-	n = event_count;
-	if (n >= AUDIO_EVENTS_MAX)
-		return;
-	events[n].time_us = sceKernelGetSystemTimeLow();
-	events[n].hook = hook;
-	events[n].a0 = a0;
-	events[n].a1 = a1;
-	events[n].a2 = a2;
-	events[n].ret = ret;
-	events[n].active = active;
-	event_count = n + 1;
-}
-#else
-#define rec(hook, a0, a1, a2, ret)	((void)0)
 #endif
 
 /* Originals, filled in before the matching syscall is patched. */
@@ -434,8 +388,6 @@ static int my_ChReserve(int ch, int samples, int format)
 {
 	int ret = orig_ChReserve(ch, samples, format);
 
-	rec(H_ChReserve, ch, samples, format, ret);
-
 	if ((u32)ret < AUDIO_HW_CHANNELS) {
 		chans[ret].samples = samples;
 		chans[ret].mono = (format & 0x10) != 0;
@@ -449,8 +401,6 @@ static int my_SetChannelDataLen(int ch, int samples)
 {
 	int ret = orig_SetChannelDataLen(ch, samples);
 
-	rec(H_SetChannelDataLen, ch, samples, 0, ret);
-
 	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS)
 		chans[ch].samples = samples;
 	return ret;
@@ -460,11 +410,10 @@ static int my_ChangeChannelConfig(int ch, int format)
 {
 	int ret = orig_ChangeChannelConfig(ch, format);
 
-	rec(H_ChangeChannelConfig, ch, format, 0, ret);
-
-	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS)
+	if (ret >= 0 && (u32)ch < AUDIO_HW_CHANNELS) {
 		chans[ch].mono = (format & 0x10) != 0;
 		chans[ch].fmt_known = 1;
+	}
 	return ret;
 }
 
@@ -472,7 +421,6 @@ static int my_Output(int ch, int vol, void *buf)
 {
 	int ret = orig_Output(ch, vol, buf);
 
-	rec(H_Output, ch, vol, (int)buf, ret);
 	capture_hw(ch, vol, vol, buf, ret);
 	return ret;
 }
@@ -481,7 +429,6 @@ static int my_OutputBlocking(int ch, int vol, void *buf)
 {
 	int ret = orig_OutputBlocking(ch, vol, buf);
 
-	rec(H_OutputBlocking, ch, vol, (int)buf, ret);
 	capture_hw(ch, vol, vol, buf, ret);
 	return ret;
 }
@@ -490,7 +437,6 @@ static int my_OutputPanned(int ch, int lvol, int rvol, void *buf)
 {
 	int ret = orig_OutputPanned(ch, lvol, rvol, buf);
 
-	rec(H_OutputPanned, ch, lvol, rvol, ret);
 	capture_hw(ch, lvol, rvol, buf, ret);
 	return ret;
 }
@@ -499,7 +445,6 @@ static int my_OutputPannedBlocking(int ch, int lvol, int rvol, void *buf)
 {
 	int ret = orig_OutputPannedBlocking(ch, lvol, rvol, buf);
 
-	rec(H_OutputPannedBlocking, ch, lvol, rvol, ret);
 	capture_hw(ch, lvol, rvol, buf, ret);
 	return ret;
 }
@@ -507,8 +452,6 @@ static int my_OutputPannedBlocking(int ch, int lvol, int rvol, void *buf)
 static int my_SRCChReserve(int samples, int freq, int channels)
 {
 	int ret = orig_SRCChReserve(samples, freq, channels);
-
-	rec(H_SRCChReserve, samples, freq, channels, ret);
 
 	if (ret >= 0) {
 		chans[AUDIO_CHAN_SRC].samples = samples;
@@ -523,7 +466,6 @@ static int my_SRCOutputBlocking(int vol, void *buf)
 {
 	int ret = orig_SRCOutputBlocking(vol, buf);
 
-	rec(H_SRCOutputBlocking, vol, (int)buf, 0, ret);
 	capture_src(vol, buf, ret, chans[AUDIO_CHAN_SRC].mono, src_rate);
 	return ret;
 }
@@ -532,8 +474,6 @@ static int my_SRCOutputBlocking(int vol, void *buf)
 static int my_Output2Reserve(int samples)
 {
 	int ret = orig_Output2Reserve(samples);
-
-	rec(H_Output2Reserve, samples, 0, 0, ret);
 
 	if (ret >= 0) {
 		chans[AUDIO_CHAN_SRC].samples = samples;
@@ -548,8 +488,6 @@ static int my_Output2ChangeLength(int samples)
 {
 	int ret = orig_Output2ChangeLength(samples);
 
-	rec(H_Output2ChangeLength, samples, 0, 0, ret);
-
 	if (ret >= 0)
 		chans[AUDIO_CHAN_SRC].samples = samples;
 	return ret;
@@ -559,7 +497,6 @@ static int my_Output2OutputBlocking(int vol, void *buf)
 {
 	int ret = orig_Output2OutputBlocking(vol, buf);
 
-	rec(H_Output2OutputBlocking, vol, (int)buf, 0, ret);
 	capture_src(vol, buf, ret, 0, AUDIO_RATE);
 	return ret;
 }
@@ -666,7 +603,6 @@ int audio_capture_init(void *ring_mem)
 
 #if UVC_DEBUG
 	memset(&stats, 0, sizeof(stats));
-	event_count = 0;
 #endif
 	memset(chans, 0, sizeof(chans));
 	src_rate = AUDIO_RATE;
@@ -719,23 +655,13 @@ int audio_capture_init(void *ring_mem)
 	sceKernelDcacheWritebackInvalidateAll();
 	sceKernelIcacheInvalidateAll();
 
-#if UVC_DEBUG
-	{
-		struct audio_probe pr;
-
-		audio_probe_table(&pr);
-		LOG("audio: syscall table probe: base A %p wrappers %u origs %u; base B %p wrappers %u origs %u\n",
-		    (void *)pr.base[0], pr.wrappers[0], pr.origs[0], (void *)pr.base[1],
-		    pr.wrappers[1], pr.origs[1]);
-		log_flush();
-	}
-#endif
 	hooks_in_place = n;
 	LOG("audio: %d of %d sceAudio hooks installed (mask 0x%03X)\n", n, HOOK_COUNT, stats.hooks_mask);
 	return n;
 }
 
 static int usbbus_state;		/* 0 untried, 1 ready, -1 unusable */
+void usbbus_sof_gate_remove(void);
 
 void audio_capture_shutdown(void)
 {
@@ -753,6 +679,7 @@ void audio_capture_shutdown(void)
 		sceKernelDcacheWritebackInvalidateAll();
 		sceKernelIcacheInvalidateAll();
 	}
+	usbbus_sof_gate_remove();
 	if (usbbus_state == 1)
 		usbbus_target_patch(1, 1);	/* stock behaviour */
 	hooks_in_place = 0;
@@ -760,7 +687,7 @@ void audio_capture_shutdown(void)
 }
 
 /* ---------------------------------------------------------------------- */
-/* USB bus driver frame-target experiment                                  */
+/* USB bus driver frame target                                            */
 /* ---------------------------------------------------------------------- */
 
 /*
@@ -782,10 +709,6 @@ void audio_capture_shutdown(void)
 static volatile u32 *usbbus_add;
 static volatile u32 *usbbus_next;
 static volatile u32 *usbbus_mask;
-
-/* instruction words used by the phase-locked target (see usbbus_phase_lock) */
-#define USBBUS_ORI_T4_A2_7	0x34CC0007u	/* ori  t4, a2, 7 */
-#define USBBUS_XORI_A0_T4(x)	(0x39840000u | ((u32)(x) & 0xFFFFu))	/* xori a0, t4, x */
 
 static int usbbus_find(void)
 {
@@ -837,33 +760,6 @@ int usbbus_target_patch(int add, int use_mask)
 }
 
 /*
- * Phase-locked frame target.
- *
- * The controller sends an isochronous packet only if the frame number in the
- * packet's DMA descriptor equals the frame counter when the host's IN token
- * arrives (the counter is in microframes; the host polls once per 8 of them,
- * in microframe phi of its frame). The three instructions are rewritten so the
- * bus driver computes
- *
- *	target = ((FN + (8 - phi)) & ~7) | phi
- *
- * which is always the next microframe in which the host polls, whenever in the
- * preceding millisecond the request is armed (it is armed from the SOF
- * interrupt after sceUsbbdReqSend). One request per millisecond is enough.
- *	addiu a2, t8, 8 - phi
- *	ori   t4, a2, 7
- *	xori  a0, t4, 7 ^ phi
- */
-int usbbus_phase_lock(int phi)
-{
-	if (phi < 0 || phi > 7 || usbbus_find() < 0)
-		return -1;
-	usbbus_write(0x27060000u | (u32)(8 - phi), USBBUS_ORI_T4_A2_7,
-		     USBBUS_XORI_A0_T4(7 ^ phi));
-	return 0;
-}
-
-/*
  * Which microframe (0..7) does the host poll the IN endpoint ep in?
  *
  * The controller sets bit 6 (IN token received) of the endpoint's status
@@ -878,6 +774,47 @@ int usbbus_phase_lock(int phi)
 #define UDC_EPSTS_IN		0x40u
 #define UDC_EPSTS_KEEP		0xF93Fu		/* bits the driver does not write back */
 
+#if UVC_DEBUG
+/* Driver data, offsets from the module base as in analysis/USB_FIRMWARE_ANALYSIS.md: per-endpoint struct at
+ * 0x9A50 + 0x24 * ep (word 1 FIFO size, word 2 flags: bit0 running, bit3 set at enable, bit10 descriptor armed,
+ * word 7 ISO interval mask), request queue at 0x9804 + 0x18 * ep (word 4 head request, word 5 length, word 6
+ * result), ISO-pending mask (halfword) at 0x9C72. */
+void usbbus_ep_log(int ep, const char *why)
+{
+	SceModule *m = sceKernelFindModuleByName("sceUSB_Driver");
+	u32 ctl, sts, bsz, mps, dsc, dst, dis, dim, eis, eim;
+	u32 intr;
+
+	intr = sceKernelCpuSuspendIntr();
+	ctl = UDC_REG((u32)ep * 0x20u);
+	sts = UDC_EPSTS(ep);
+	bsz = UDC_REG((u32)ep * 0x20u + 0x08u);
+	mps = UDC_REG((u32)ep * 0x20u + 0x0Cu);
+	dsc = UDC_REG((u32)ep * 0x20u + 0x14u);
+	dst = UDC_DEVSTS;
+	dis = UDC_REG(0x40Cu);
+	dim = UDC_REG(0x410u);
+	eis = UDC_REG(0x414u);
+	eim = UDC_REG(0x418u);
+	sceKernelCpuResumeIntr(intr);
+	LOG("usb: ep%d state [%s]: ctl %08X sts %08X bufsz %08X maxpkt %08X desc %08X | devsts %08X devirq %08X/%08X "
+	    "epirq %08X/%08X\n", ep, why, ctl, sts, bsz, mps, dsc, dst, dis, dim, eis, eim);
+	if (m != NULL && m->text_size + m->data_size + m->bss_size > 0x9CA0u) {
+		volatile u32 *e = (volatile u32 *)(m->text_addr + 0x9A50u + 0x24u * (u32)ep);
+		volatile u32 *q = (volatile u32 *)(m->text_addr + 0x9804u + 0x18u * (u32)ep);
+		unsigned int iso = *(volatile unsigned short *)(m->text_addr + 0x9C72u);
+
+		LOG("usb: ep%d driver [%s]: flags %08X fifo %08X mask %08X | queue head %08X len %08X res %08X | iso pending %04X\n",
+		    ep, why, (unsigned)e[2], (unsigned)e[1], (unsigned)e[7], (unsigned)q[4], (unsigned)q[5],
+		    (unsigned)q[6], iso);
+	} else {
+		LOG("usb: ep%d driver [%s]: module not found or smaller than expected\n", ep, why);
+	}
+}
+#else
+void usbbus_ep_log(int ep, const char *why) { (void)ep; (void)why; }
+#endif
+
 int usbbus_frame_phase(void)
 {
 	return (int)((UDC_DEVSTS >> 18) & 7u);
@@ -885,8 +822,11 @@ int usbbus_frame_phase(void)
 
 int usbbus_measure_phase(int ep)
 {
-	unsigned int hist[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-	unsigned int total = 0, best = 0, i, tries, misses = 0;
+	/* kept from call to call until there is a verdict: after a stream is reopened a call can stop at its 12
+	 * misses with only a few samples, all in one phase, and would never reach 24 on its own */
+	static unsigned int hist[8];
+	static unsigned int total;
+	unsigned int best = 0, i, tries, misses = 0;
 	int best_phi = 0;
 
 	for (tries = 0; tries < 160 && total < 48 && misses < 12; tries++) {
@@ -922,9 +862,140 @@ int usbbus_measure_phase(int ep)
 	}
 	LOG("usb: host poll phase samples %u: %u %u %u %u %u %u %u %u\n", total,
 	    hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
-	if (total < 24 || best * 100u < total * 75u)
+	if (total >= 24 && best * 100u >= total * 75u)
+		i = 1;			/* verdict: one phase */
+	else if (total >= 48)
+		i = 0;			/* verdict: no clear phase, start over */
+	else
+		return -1;		/* too few samples so far: keep them */
+	memset(hist, 0, sizeof(hist));
+	total = 0;
+	return i ? best_phi : -1;
+}
+
+/*
+ * SOF gate (see analysis/USB_FIRMWARE_ANALYSIS.md).
+ *
+ * sceUSB_Driver arms a queued isochronous request from its SOF interrupt, which
+ * fires every microframe, by calling the arm routine at +0x65F8 from +0x712C, and
+ * then masks SOF again (+0x713C). The arm routine targets the descriptor at FN + 1
+ * (with usbbus_target_patch(1, 0)), so the packet only goes out if the host polls
+ * in the microframe after the arming interrupt.
+ *
+ * The call is redirected to usbbus_sof_hook(): the request is armed only in the
+ * microframe before the host's poll microframe phi. The hook masks SOF again itself
+ * after arming, exactly as the driver did, so the interrupt is still one-shot per
+ * request. Only when a request is sent too early does the hook decline and leave SOF
+ * open for another microframe or two; the sender (see audio_gate_schedule in
+ * main.c) aims to be about 1.5 microframes early, so that is 2 interrupts per
+ * millisecond, not 8. The mask instruction at +0x713C becomes a no-op so that the
+ * driver's own masking cannot close SOF after a declined call. A request sent too
+ * late for this millisecond waits for the next one; it is never armed in a wrong
+ * microframe.
+ *
+ * The jal's operand is relocated, so the expected word is derived from the
+ * module's load address. Every word is checked before anything is written.
+ */
+#define USBBUS_SOF_ARM_OFF	0x65F8u
+#define USBBUS_SOF_CALL_OFF	0x712Cu
+#define USBBUS_SOF_MASK_OFF	0x713Cu
+#define USBBUS_SOF_MASK_ORIG	0x35EE0020u	/* ori t6, t7, 0x20  (mask SOF)  */
+#define USBBUS_SOF_MASK_KEEP	0x35EE0000u	/* ori t6, t7, 0     (leave it) */
+#define UDC_DEVIRQ_MASK		UDC_REG(0x410u)
+#define UDC_DEVIRQ_SOF		0x20u
+#define USBBUS_JAL(a)		(0x0C000000u | (((u32)(a) >> 2) & 0x03FFFFFFu))
+
+static volatile u32 *sof_call, *sof_mask;
+static u32 sof_call_orig;
+static void (*sof_arm)(void *);
+static volatile int sof_phi = -1;
+static int sof_state;			/* 0 not installed, 1 installed, -1 unusable */
+static volatile unsigned int sof_arms, sof_skips;
+
+/* Runs in the bus driver's SOF interrupt: a0 = the endpoint, nothing else is used. */
+static void usbbus_sof_hook(void *ep)
+{
+	int phi = sof_phi;
+
+	if (phi >= 0 && (int)(((UDC_DEVSTS >> 18) + 1u) & 7u) != phi) {
+		sof_skips++;
+		return;
+	}
+	sof_arms++;
+	sof_arm(ep);
+	UDC_DEVIRQ_MASK |= UDC_DEVIRQ_SOF;	/* what the driver's own masking at +0x713C did */
+}
+
+/* phi 0..7: arm only in the microframe before phi. phi < 0: stock behaviour (hook stays in, passes through). */
+int usbbus_sof_gate(int phi)
+{
+	if (phi < 0) {
+		sof_phi = -1;
+		return 0;
+	}
+	if (phi > 7)
 		return -1;
-	return best_phi;
+	if (sof_state == 0) {
+		SceModule *m = sceKernelFindModuleByName("sceUSB_Driver");
+		u32 intr;
+
+		sof_state = -1;
+		if (m == NULL) {
+			LOG("usb: sof gate: sceUSB_Driver not found\n");
+		} else {
+			volatile u32 *c = (volatile u32 *)(m->text_addr + USBBUS_SOF_CALL_OFF);
+			volatile u32 *k = (volatile u32 *)(m->text_addr + USBBUS_SOF_MASK_OFF);
+			u32 arm = m->text_addr + USBBUS_SOF_ARM_OFF;
+			u32 hook = (u32)usbbus_sof_hook;
+
+			if (c[0] != USBBUS_JAL(arm) || k[0] != USBBUS_SOF_MASK_ORIG) {
+				LOG("usb: sof gate: unexpected words %08X (want %08X) and %08X; not patching\n",
+				    (unsigned)c[0], (unsigned)USBBUS_JAL(arm), (unsigned)k[0]);
+			} else if ((((u32)c + 4u) ^ hook) & 0xF0000000u) {
+				LOG("usb: sof gate: hook %08X is out of jal range of %p\n", (unsigned)hook, (void *)c);
+			} else {
+				sof_call = c;
+				sof_mask = k;
+				sof_call_orig = c[0];
+				sof_arm = (void (*)(void *))arm;
+				sof_phi = phi;
+				intr = sceKernelCpuSuspendIntr();
+				*c = USBBUS_JAL(hook);
+				*k = USBBUS_SOF_MASK_KEEP;
+				sceKernelDcacheWritebackInvalidateAll();
+				sceKernelIcacheInvalidateAll();
+				sceKernelCpuResumeIntr(intr);
+				sof_state = 1;
+				LOG("usb: sof gate installed (hook %08X, arm routine %08X)\n", (unsigned)hook, (unsigned)arm);
+			}
+		}
+	}
+	if (sof_state != 1)
+		return -1;
+	sof_phi = phi;
+	return 0;
+}
+
+/* Put the driver's two instructions back (before the plugin's memory goes away). */
+void usbbus_sof_gate_remove(void)
+{
+	if (sof_state == 1) {
+		u32 intr = sceKernelCpuSuspendIntr();
+
+		sof_phi = -1;
+		*sof_call = sof_call_orig;
+		*sof_mask = USBBUS_SOF_MASK_ORIG;
+		sceKernelDcacheWritebackInvalidateAll();
+		sceKernelIcacheInvalidateAll();
+		sceKernelCpuResumeIntr(intr);
+	}
+	sof_state = 0;
+}
+
+void usbbus_sof_stats(unsigned int *arms, unsigned int *skips)
+{
+	*arms = sof_arms;
+	*skips = sof_skips;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -943,17 +1014,13 @@ void audio_capture_set_active(int on)
 		for (i = 0; i < AUDIO_CHAN_COUNT; i++)
 			chans[i].valid = 0;
 		mix_drain = now_frame() - AUDIO_LAG_FRAMES;
-#if UVC_AUDIO_BEEP
-		beep_left = BEEP_FRAMES;
-		beep_phase = 0;
-#endif
 	}
 	active = on ? 1 : 0;
 	sceKernelCpuResumeIntr(intr);
 }
 
 /*
- * Both audio_frames_ready() and audio_pull() size a packet by the real time that
+ * audio_pull() sizes a packet by the real time that
  * has passed since the previous one, not by a fixed 44.1 frames per call: the
  * rate at which the host and the PSP's USB stack hand packets over is not 1 per
  * millisecond (measured: about 1170 per second), so only the clock can keep the
@@ -963,17 +1030,6 @@ void audio_capture_set_active(int on)
 static int frames_owed(void)		/* interrupts suspended */
 {
 	return (int)((now_frame() - AUDIO_LAG_FRAMES) - mix_drain);
-}
-
-int audio_frames_ready(void)
-{
-	u32 intr = sceKernelCpuSuspendIntr();
-	int err = frames_owed();
-
-	sceKernelCpuResumeIntr(intr);
-	if (err < 0)
-		return 0;
-	return err > AUDIO_PKT_MAX_FRAMES ? AUDIO_PKT_MAX_FRAMES : err;
 }
 
 int audio_pull(unsigned char *dst)
@@ -1023,18 +1079,6 @@ int audio_pull(unsigned char *dst)
 			ring[idx + 1] = 0;
 		}
 	}
-#if UVC_AUDIO_BEEP
-	for (i = 0; i < frames && beep_left > 0; i++, beep_left--) {
-		short v;
-
-		beep_phase += BEEP_HZ;
-		if (beep_phase >= AUDIO_RATE)
-			beep_phase -= AUDIO_RATE;
-		v = beep_phase < AUDIO_RATE / 2 ? BEEP_LEVEL : -BEEP_LEVEL;
-		out[i * 2] = v;
-		out[i * 2 + 1] = v;
-	}
-#endif
 	return frames;
 }
 
@@ -1049,59 +1093,4 @@ void audio_get_stats(struct audio_stats *out)
 	peak_out_acc = 0;
 }
 
-int audio_get_events(struct audio_event *out, int from, int max, const char **names_out)
-{
-	int n = event_count;
-	int i;
-
-	(void)names_out;
-	if (n > AUDIO_EVENTS_MAX)
-		n = AUDIO_EVENTS_MAX;
-	for (i = from; i < n && i - from < max; i++)
-		out[i - from] = events[i];
-	return i > from ? i : from;
-}
-
-static void probe_base(const u32 *b, struct audio_probe *out, int slot)
-{
-	u32 i;
-	int h;
-
-	out->base[slot] = (u32)b;
-	out->wrappers[slot] = 0;
-	out->origs[slot] = 0;
-	if (!kptr_ok(b, out->scanned * 4))
-		return;
-	for (i = 0; i < out->scanned; i++) {
-		u32 w = b[i] & 0x0FFFFFFFu;
-
-		for (h = 0; h < HOOK_COUNT; h++) {
-			if (!hooks[h].installed)
-				continue;
-			if (w == ((u32)hooks[h].wrapper & 0x0FFFFFFFu))
-				out->wrappers[slot]++;
-			else if (w == ((u32)*hooks[h].orig & 0x0FFFFFFFu))
-				out->origs[slot]++;
-		}
-	}
-}
-
-void audio_probe_table(struct audio_probe *out)
-{
-	u32 c;
-
-	memset(out, 0, sizeof(*out));
-	out->scanned = 0x2000;
-	__asm__ volatile("cfc0 %0, $12" : "=r"(c));
-	probe_base((const u32 *)c, out, 0);
-	if (kptr_ok((const void *)c, 4))
-		probe_base((const u32 *)*(const u32 *)c, out, 1);
-}
-
-const char *audio_hook_name(int hook)
-{
-	if (hook < 0 || hook >= HOOK_COUNT)
-		return "?";
-	return hooks[hook].name;
-}
 #endif /* UVC_DEBUG */
