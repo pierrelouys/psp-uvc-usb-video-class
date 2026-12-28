@@ -602,9 +602,12 @@ vme_kernel565:
 	jr	$ra
 	nop
 
-me_csc_blob_end:
-	.set	pop
-
 /* vme_kernel4444: one run of the 6-pass RGBA4444 -> YUY2 kernel (generated). Uses $t0..$t2; returns with jr $ra. */
 vme_kernel4444:
 #include "me_vme_kernel4444.inc"
+	jr	$ra
+	nop
+
+/* everything the ME runs must be above this label: the SC copies only [start, end) */
+me_csc_blob_end:
+	.set	pop

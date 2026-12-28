@@ -1134,7 +1134,11 @@ static void ring_free(void)
 	ring_mem = NULL;
 }
 
-/* Forces the clocks (a game may lower them after the plugin loaded); checked every 256 frames. */
+/*
+ * Forces the clocks (a game may lower them after the plugin loaded). Checked every vblank while a cable is in
+ * and nothing is streaming, so that the host can enumerate the device even under a game that runs very slowly,
+ * and every 256 frames while streaming.
+ */
 #define UVC_CPU_MHZ	333
 #define UVC_BUS_MHZ	166
 static int clock_cpu, clock_bus;
@@ -1825,6 +1829,10 @@ static int uvc_run(struct uvc_state *st)
 			LOG("USB state 0x%03X -> 0x%03X\n", last_usb_state, usb_state);
 			last_usb_state = usb_state;
 		}
+
+		/* before the host enumerates, not only once it streams: capture_frame() is never reached otherwise */
+		if ((usb_state & PSP_USB_STATUS_CABLE_CONNECTED) && !stream)
+			clock_apply();
 
 		/*
 		 * Cable in, state "unknown" and the host never configured us: it

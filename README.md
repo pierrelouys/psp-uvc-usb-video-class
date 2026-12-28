@@ -28,7 +28,7 @@ model. See [Limits](#limits-things-that-wont-play) before relying on it.
   times a second, so the host doesn't drop the device.
 * **Shares the ME with the game** through Sony's own locked ME call, and checks before every job that the ME
   hasn't been reloaded or changed underneath it.
-* CPU and bus clocks are held at 333/166 MHz (a game may lower them).
+* CPU and bus clocks are held at 333/166 MHz while a USB cable is connected (a game may lower them).
 
 ## Tested on
 
